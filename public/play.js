@@ -1,0 +1,158 @@
+import { $, ACTIONS, MODES, errorText, escape, message, request } from './shared.js';
+
+const token = location.hash.slice(1);
+const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
+const game = $('game');
+let rendered = '';
+let saving = false;
+let polling = false;
+let version = 0;
+let stopped = !validToken;
+
+function scoring(mode) {
+  return mode === 'technical'
+    ? 'Ваши баллы равны конечной скорости минус начальная.'
+    : 'Сравниваются конечные скорости. За победу — 10 баллов, за ничью — по 5, за поражение — 0.';
+}
+
+function teamCard(seat, title) {
+  return `<article class="team-card panel">
+    <p class="muted">${title} · ${seat.startSpeed === 2 ? 'Лидер' : 'Отстающий'}</p>
+    <h2>${escape(seat.team)}</h2>
+    <dl class="telemetry"><div><dt>Скорость</dt><dd>${seat.speed}</dd></div>
+      <div><dt>Бюджет</dt><dd>${seat.budget}</dd></div></dl>
+  </article>`;
+}
+
+function quiz() {
+  return `<section class="panel stack">
+    <h2>Правила матча</h2>
+    <p>У вас один соперник и три раунда. В каждом раунде выберите одно действие в пределах бюджета.</p>
+    <ul class="rules">${Object.values(ACTIONS).map(action =>
+      `<li><strong>${action.name}</strong><span>Цена ${action.cost} · ${action.rule}</span></li>`).join('')}</ul>
+    <p>Цена списывается даже при неудаче. Попытки прорыва независимы. Скорость и бюджет переходят в следующий раунд. После третьего раунда остаток бюджета не приносит баллов.</p>
+    <p>Подтверждённый ход фиксируется. Сервер покажет оба хода и их исходы после выбора обоих участников.</p>
+    <form id="quiz" class="stack section-divider">
+      <h2>Контрольные вопросы</h2>
+      <label>Сколько стоит неудачный прорыв?
+        <select name="cost" required>
+          <option value="">Выберите ответ</option><option>0</option><option>2</option><option>4</option>
+        </select>
+      </label>
+      <label>Каков шанс успеха следующего прорыва после неудачи?
+        <select name="chance" required>
+          <option value="">Выберите ответ</option><option value="10">10%</option>
+          <option value="30">30%</option><option value="60">60%</option>
+        </select>
+      </label>
+      <label>Как в вашей паре рассчитываются баллы?
+        <select name="scoring" required>
+          <option value="">Выберите ответ</option>
+          <option value="technical">Конечная скорость минус начальная</option>
+          <option value="tournament">10 за победу, 5 за ничью, 0 за поражение</option>
+          <option value="budget">Остаток бюджета</option>
+        </select>
+      </label>
+      <button>Проверить и подтвердить готовность</button>
+    </form>
+  </section>`;
+}
+
+function roundForm(state) {
+  return `<form id="move" class="panel stack">
+    <fieldset><legend>Ваше действие</legend>
+      <div class="actions">${Object.entries(ACTIONS).map(([id, action]) => {
+        const disabled = action.cost > state.you.budget;
+        return `<label class="action"><input type="radio" name="action" value="${id}" required ${disabled ? 'disabled' : ''}>
+          <span><strong>${action.name}</strong><small>${action.rule}${disabled ? ' · Не хватает бюджета' : ''}</small></span>
+          <span class="cost">${action.cost}<small>цена</small></span></label>`;
+      }).join('')}</div>
+    </fieldset>
+    <button>Подтвердить ход</button>
+  </form>`;
+}
+
+function history(state) {
+  if (!state.history.length) return '';
+  return `<section class="panel stack"><h2>История матча</h2><div class="table-wrap">
+    <table><thead><tr><th>Раунд</th><th>Команда</th><th>Ход</th><th>Прирост</th><th>Скорость</th><th>Бюджет</th></tr></thead>
+    <tbody>${state.history.map(move => `<tr><td>${move.round}</td><td>${escape(state[move.side].team)}</td>
+      <td>${ACTIONS[move.action].name}${move.action === 'breakthrough' ? (move.gain ? ' · успех' : ' · неудача') : ''}</td>
+      <td>+${move.gain}</td><td>${move.speed}</td><td>${move.budget}</td></tr>`).join('')}</tbody></table>
+  </div></section>`;
+}
+
+function render(state) {
+  // Opponent readiness does not replace the quiz while the participant is answering it.
+  const signature = JSON.stringify({ ...state, opponent: { ...state.opponent, ready: state.you.ready && state.opponent.ready } });
+  if (signature === rendered) return;
+  rendered = signature;
+  const complete = state.round === 4;
+  const ready = state.you.ready && state.opponent.ready;
+  const title = complete ? 'Матч завершён' : state.closed_at ? 'Сессия закрыта' :
+    ready ? 'Раунд ' + state.round + ' из 3' : 'Подготовка к матчу';
+  const waiting = state.accepted
+    ? 'Ваш ход принят, ждём соперника. Ваш выбор — «' + ACTIONS[state.accepted].name + '».'
+    : 'Вы готовы. Ждём, пока соперник ответит на контрольные вопросы.';
+  let main = '';
+  if (complete) main = `<section class="panel result"><div class="muted">Ваши итоговые баллы</div><strong>${state.you.points}</strong></section>`;
+  else if (state.closed_at) main = '<p class="panel status">Ведущий завершил сессию.</p>';
+  else if (!state.you.ready) main = quiz();
+  else if (!ready || state.accepted) main = `<p class="panel status" role="status">${waiting}</p>`;
+  else main = roundForm(state);
+
+  game.innerHTML = `<div class="stack">
+    <div><p class="meta">${state.rehearsal ? 'Репетиция · ' : ''}${MODES[state.mode]} · Стартовый бюджет ${state.initial_budget}</p>
+      <h1>${title}</h1><p class="muted">${scoring(state.mode)}</p></div>
+    <section class="teams" aria-label="Состояние команд">
+      ${teamCard(state.you, 'Ваша команда')}${teamCard(state.opponent, 'Соперник')}
+    </section>
+    ${main}${history(state)}
+  </div>`;
+  $('quiz')?.addEventListener('submit', event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    void update('ready', { cost: Number(data.get('cost')), chance: Number(data.get('chance')), scoring: data.get('scoring') });
+  });
+  $('move')?.addEventListener('submit', event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    void update('move', { round: state.round, action: data.get('action') });
+  });
+  if (complete || state.closed_at) stopped = true;
+  return true;
+}
+
+async function update(endpoint = 'state', body) {
+  if (stopped || saving || (!body && polling)) return;
+  const current = body ? ++version : version;
+  if (body) saving = true;
+  else polling = true;
+  const button = game.querySelector('form button');
+  if (button && body) button.disabled = true;
+  try {
+    const result = await request('/api/play/' + endpoint, { token, body });
+    if (current !== version) return;
+    if (render(endpoint === 'move' ? result.state : result) || body || $('error').dataset.kind === 'network') message('error');
+  } catch (error) {
+    if (current !== version) return;
+    const terminal = error.status === 401 || error.status === 404;
+    if (terminal) {
+      stopped = true;
+      game.innerHTML = '<h1>Матч недоступен</h1>';
+    }
+    $('error').dataset.kind = error.status ? 'input' : 'network';
+    message('error', errorText(error));
+  } finally {
+    if (body) saving = false;
+    else polling = false;
+    if (button && body) button.disabled = false;
+  }
+}
+
+if (validToken) {
+  await update();
+  const timer = setInterval(() => stopped ? clearInterval(timer) : void update(), 1800);
+} else {
+  game.innerHTML = '<h1>Личная ссылка</h1><p>Откройте ссылку участника, которую выдал ведущий.</p>';
+}

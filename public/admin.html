@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Панель ведущего · Гран-при инноваций</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/admin.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Гран-при инноваций</span>
+      <button id="logout" type="button" class="secondary compact" hidden>Выйти</button>
+    </div>
+  </header>
+  <main class="shell admin-layout">
+    <h1>Панель ведущего</h1>
+    <p id="error" class="error" role="alert" hidden></p>
+    <p id="notice" role="status" hidden></p>
+    <form id="login" class="panel login stack">
+      <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+      <button>Войти</button>
+    </form>
+    <div id="workspace" class="dashboard" hidden>
+      <aside class="panel stack">
+        <h2>Эксперименты</h2>
+        <label>Текущий эксперимент<select id="experiments"></select></label>
+        <form id="new-experiment" class="stack">
+          <label>Название эксперимента<input name="name" maxlength="120" required></label>
+          <button>Создать эксперимент</button>
+        </form>
+        <form id="new-session" class="stack section-divider" hidden>
+          <h2>Новая сессия</h2>
+          <label>Название сессии<input name="name" maxlength="120" required></label>
+          <label class="inline"><input name="rehearsal" type="checkbox"> Репетиция</label>
+          <button>Создать сессию</button>
+        </form>
+      </aside>
+      <div class="stack">
+        <section id="sessions-panel" class="panel stack" hidden>
+          <h2>Сессии</h2>
+          <div id="sessions"></div>
+          <div class="toolbar">
+            <button type="button" id="report" class="secondary">Отчёт</button>
+            <a id="export" class="button secondary" download>Выгрузить CSV</a>
+          </div>
+        </section>
+        <section id="details" class="panel stack" aria-label="Ход сессии" hidden>
+          <div class="toolbar split"><h2 id="session-name"></h2><button id="close" type="button" class="secondary compact">Закрыть сессию</button></div>
+          <div id="progress"></div>
+          <h3>Личные ссылки</h3>
+          <p class="muted">Раздайте каждому участнику одну ссылку. Для основной выборки проверяйте, что участник ещё не играл.</p>
+          <div id="links"></div>
+        </section>
+        <section id="report-panel" class="panel stack" aria-label="Статистический отчёт" hidden></section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
