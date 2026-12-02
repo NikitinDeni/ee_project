@@ -103,3 +103,7 @@ tr:last-child td { border-bottom: 0; }
   .team-card { padding: .65rem; }
   .masthead-inner { font-size: .875rem; }
 }
+
+.join-qr { display: block; width: min(100%, 22rem); height: auto; background: #fff; }
+.join-card { max-width: 32rem; margin-inline: auto; }
+.seat-links label { min-width: 0; flex: 1; }

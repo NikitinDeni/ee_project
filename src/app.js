@@ -1,4 +1,5 @@
 import express from 'express';
+import QRCode from 'qrcode';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { RULESETS } from './game.js';
@@ -6,6 +7,10 @@ import { HttpError } from './errors.js';
 import { createSession, exportCsv, reportRows, requiredName, sessionDetails } from './host.js';
 import { participantState, setReady, submitMove } from './participant.js';
 import { buildReport } from './report.js';
+import {
+  activatePersonalSeat, browserHash, claimSeat, ensureBrowser, joinPageState,
+  publicOrigin, setRecruitment, sharedJoinUrl, verifyJoinCode
+} from './recruitment.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const COOKIE = 'grid_host';
@@ -35,10 +40,12 @@ function digest(value) {
   return createHash('sha256').update(value).digest();
 }
 
-export function createApp(pool, { password, secure = false, draw } = {}) {
+export function createApp(pool, { password, secure = false, publicBaseUrl, draw } = {}) {
   if (typeof password !== 'string' || password.trim().length < 16) {
     throw new Error('ADMIN_PASSWORD must be at least 16 characters');
   }
+  const origin = publicOrigin(publicBaseUrl, secure);
+  const joinUrl = (req, code) => sharedJoinUrl(code, origin ?? (req.protocol + '://' + req.get('host')));
   const key = digest(password);
   const sign = payload => createHmac('sha256', key).update(payload).digest('base64url');
   const app = express();
@@ -65,13 +72,28 @@ export function createApp(pool, { password, secure = false, draw } = {}) {
 
   app.use('/assets', express.static(publicDir, { index: false }));
   app.get(['/', '/admin'], (req, res) => res.sendFile('admin.html', { root: publicDir }));
-  app.get('/play', (req, res) => res.sendFile('play.html', { root: publicDir }));
+  app.get('/play', (req, res) => {
+    ensureBrowser(req, res, secure);
+    res.sendFile('play.html', { root: publicDir });
+  });
+  app.get('/join/:code', (req, res) => {
+    verifyJoinCode(req.params.code);
+    ensureBrowser(req, res, secure);
+    res.sendFile('join.html', { root: publicDir });
+  });
   app.use('/api', (req, res, next) => {
     if (req.method === 'POST' && !req.is('application/json')) {
       throw new HttpError(415, 'Ожидается запрос в формате JSON.');
     }
     next();
   }, express.json({ limit: '8kb' }));
+
+  app.get('/api/join/:code', async (req, res) => {
+    res.json(await joinPageState(pool, verifyJoinCode(req.params.code), browserHash(req)));
+  });
+  app.post('/api/join/:code', async (req, res) => {
+    res.json(await claimSeat(pool, verifyJoinCode(req.params.code), browserHash(req)));
+  });
 
   const cookieOptions = { httpOnly: true, secure, sameSite: 'strict', path: '/api/admin' };
   const failedLogins = new Map();
@@ -130,12 +152,32 @@ export function createApp(pool, { password, secure = false, draw } = {}) {
   admin.post('/experiments/:id/sessions', async (req, res) => {
     res.status(201).json(await createSession(pool, verifyId(req.params.id), req.body));
   });
-  admin.get('/sessions/:id', async (req, res) => {
-    res.json(await sessionDetails(pool, verifyId(req.params.id)));
+  async function sendSession(req, res) {
+    const { join_code, recruiting, ...session } = await sessionDetails(pool, verifyId(req.params.id));
+    res.json({
+      ...session,
+      recruitment: {
+        open: recruiting, occupied: session.seats.filter(seat => seat.occupied).length,
+        total: session.seats.length, url: joinUrl(req, join_code)
+      }
+    });
+  }
+
+  admin.get('/sessions/:id', sendSession);
+  admin.post('/sessions/:id/recruitment', async (req, res) => {
+    if (typeof req.body?.open !== 'boolean') throw new HttpError(400, 'Укажите действие для набора.');
+    await setRecruitment(pool, verifyId(req.params.id), req.body.open);
+    await sendSession(req, res);
+  });
+  admin.get('/sessions/:id/qr.png', async (req, res) => {
+    const { rows: [session] } = await pool.query('SELECT join_code FROM sessions WHERE id=$1', [verifyId(req.params.id)]);
+    if (!session?.join_code) throw new HttpError(404, 'Откройте набор, чтобы получить QR-код.');
+    const qr = await QRCode.toBuffer(joinUrl(req, session.join_code), { width: 512, margin: 4 });
+    res.type('png').send(qr);
   });
   admin.post('/sessions/:id/close', async (req, res) => {
     const { rows: [session] } = await pool.query(
-      'UPDATE sessions SET closed_at=COALESCE(closed_at,now()) WHERE id=$1 RETURNING closed_at',
+      'UPDATE sessions SET closed_at=COALESCE(closed_at,now()), recruiting=false WHERE id=$1 RETURNING closed_at',
       [verifyId(req.params.id)]
     );
     if (!session) throw new HttpError(404, 'Сессия не найдена.');
@@ -157,11 +199,7 @@ export function createApp(pool, { password, secure = false, draw } = {}) {
   play.use(async (req, res, next) => {
     const token = (req.get('authorization') ?? '').match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
     if (!token) throw new HttpError(401, 'Откройте личную ссылку от ведущего.');
-    const { rows: [player] } = await pool.query(
-      'SELECT id, pair_id, session_id FROM players WHERE token=$1', [token]
-    );
-    if (!player) throw new HttpError(404, 'Личная ссылка не найдена.');
-    req.player = player;
+    req.player = await activatePersonalSeat(pool, token, browserHash(req));
     next();
   });
   play.get('/state', async (req, res) => res.json(await participantState(pool, req.player.id)));

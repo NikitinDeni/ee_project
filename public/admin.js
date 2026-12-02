@@ -9,6 +9,7 @@ let checked = new Set();
 let detailVersion = 0;
 let reportVersion = 0;
 let refreshing = false;
+let recruitmentUpdating = false;
 
 function connected(ok) {
   $('login').hidden = ok;
@@ -104,7 +105,36 @@ async function refreshExperiments(preferred = experimentId) {
   connected(true);
 }
 
+async function copyLink(input) {
+  try {
+    await navigator.clipboard.writeText(input.value);
+    message('notice', 'Ссылка скопирована.');
+  } catch {
+    input.select();
+    message('notice', 'Ссылка выделена. Скопируйте её сочетанием Ctrl+C или ⌘C.');
+  }
+}
+
+function showRecruitment(session) {
+  const { open, occupied, total, url } = session.recruitment;
+  const full = occupied === total;
+  const state = full ? 'Все места заняты' : open ? 'Набор открыт' : 'Набор закрыт';
+  const label = state + ' · Занято мест ' + occupied + '/' + total;
+  if ($('recruitment-status').textContent !== label) $('recruitment-status').textContent = label;
+  const toggle = $('recruitment-toggle');
+  toggle.dataset.open = String(open);
+  toggle.textContent = open ? 'Закрыть набор' : 'Открыть набор';
+  toggle.disabled = recruitmentUpdating || Boolean(session.closed_at) || full;
+  $('join-share').hidden = !url;
+  $('join-url').value = url ?? '';
+  const qr = $('join-qr');
+  const src = API + '/sessions/' + session.id + '/qr.png';
+  if (!url) qr.removeAttribute('src');
+  else if (qr.getAttribute('src') !== src) qr.src = src;
+}
+
 function showProgress(session) {
+  showRecruitment(session);
   $('session-name').textContent = session.name + (session.rehearsal ? ' · Репетиция' : '');
   const rounds = session.total_rounds;
   $('close').hidden = Boolean(session.closed_at);
@@ -122,21 +152,13 @@ async function openSession(id) {
   if (version !== detailVersion) return;
   detailsId = id;
   showProgress(session);
-  $('links').innerHTML = `<ol class="link-list">${session.links.map((path, i) => {
+  $('links').innerHTML = `<ol class="link-list seat-links">${session.links.map((path, i) => {
     const link = escape(new URL(path, location.origin).href);
-    return `<li><input type="url" aria-label="Личная ссылка ${i + 1}" value="${link}" readonly>
+    return `<li><label>${escape(session.seats[i].team)}<input type="url" value="${link}" readonly></label>
       <button type="button" class="secondary compact">Копировать</button></li>`;
   }).join('')}</ol>`;
-  $('links').querySelectorAll('button').forEach(button => button.addEventListener('click', async () => {
-    const input = button.previousElementSibling;
-    try {
-      await navigator.clipboard.writeText(input.value);
-      message('notice', 'Ссылка скопирована.');
-    } catch {
-      input.select();
-      message('notice', 'Ссылка выделена. Скопируйте её сочетанием Ctrl+C или ⌘C.');
-    }
-  }));
+  $('links').querySelectorAll('button').forEach(button => button.addEventListener('click',
+    () => void copyLink(button.parentElement.querySelector('input'))));
   $('details').hidden = false;
 }
 
@@ -261,6 +283,28 @@ $('report-version').addEventListener('change', () => {
   checked.clear();
   renderSessions();
 });
+$('copy-join-url').addEventListener('click', () => void copyLink($('join-url')));
+$('recruitment-toggle').addEventListener('click', () => {
+  const id = detailsId;
+  if (!id || recruitmentUpdating) return;
+  const version = ++detailVersion;
+  const button = $('recruitment-toggle');
+  const open = button.dataset.open !== 'true';
+  recruitmentUpdating = true;
+  button.disabled = true;
+  void act(null, async () => {
+    let session;
+    try {
+      session = await request(API + '/sessions/' + id + '/recruitment', { body: { open } });
+    } finally {
+      recruitmentUpdating = false;
+      if (version === detailVersion && id === detailsId) {
+        if (session) showProgress(session);
+        else button.disabled = false;
+      }
+    }
+  });
+});
 $('close').addEventListener('click', () => {
   const id = detailsId;
   if (!id || !confirm('Закрыть сессию? После закрытия новые ходы не принимаются.')) return;
@@ -290,7 +334,7 @@ $('logout').addEventListener('click', () => void act($('logout'), async () => {
 setInterval(async () => {
   const id = detailsId;
   const version = detailVersion;
-  if (!id || refreshing || document.hidden) return;
+  if (!id || refreshing || recruitmentUpdating || document.hidden) return;
   refreshing = true;
   try {
     const session = await request(API + '/sessions/' + id);

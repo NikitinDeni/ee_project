@@ -50,9 +50,19 @@
         </section>
         <section id="details" class="panel stack" aria-label="Ход сессии" hidden>
           <div class="toolbar split"><h2 id="session-name"></h2><button id="close" type="button" class="secondary compact">Закрыть сессию</button></div>
+          <section class="stack section-divider" aria-labelledby="recruitment-title">
+            <h3 id="recruitment-title">Вход по QR-коду</h3>
+            <p id="recruitment-status" role="status"></p>
+            <div class="toolbar"><button id="recruitment-toggle" type="button">Открыть набор</button></div>
+            <div id="join-share" class="stack" hidden>
+              <img id="join-qr" class="join-qr" width="512" height="512" alt="QR-код общей ссылки на сессию">
+              <label>Общая ссылка<input id="join-url" type="url" readonly></label>
+              <div class="toolbar"><button id="copy-join-url" type="button" class="secondary">Копировать общую ссылку</button></div>
+            </div>
+          </section>
           <div id="progress"></div>
           <h3>Личные ссылки</h3>
-          <p class="muted">Раздайте каждому участнику одну ссылку. Для основной выборки проверяйте, что участник ещё не играл.</p>
+          <p class="muted">Личная ссылка команды позволяет восстановить доступ к её месту. Для основной выборки проверяйте, что участник ещё не играл.</p>
           <div id="links"></div>
         </section>
         <section id="report-panel" class="panel stack" aria-label="Статистический отчёт" hidden></section>

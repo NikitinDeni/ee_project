@@ -48,7 +48,9 @@ export async function sessionDetails(pool, id) {
          'ready', (SELECT count(*) FROM players WHERE pair_id=p.id AND ready),
          'accepted', (SELECT count(*) FROM moves WHERE pair_id=p.id AND round=p.round)
        ) ORDER BY p.number) FROM pairs p WHERE p.session_id=s.id) AS pairs,
-       (SELECT jsonb_agg('/play#' || token ORDER BY link_order) FROM players WHERE session_id=s.id) AS links
+       (SELECT jsonb_agg('/play#' || token ORDER BY link_order) FROM players WHERE session_id=s.id) AS links,
+       (SELECT jsonb_agg(jsonb_build_object('team', team, 'occupied', claimed_at IS NOT NULL)
+         ORDER BY link_order) FROM players WHERE session_id=s.id) AS seats
      FROM sessions s WHERE s.id=$1`, [id]
   );
   if (!session) throw new HttpError(404, 'Сессия не найдена.');
