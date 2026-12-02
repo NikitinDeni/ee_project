@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { assignSession, shuffle } from './game.js';
+import { assignSession, CURRENT_RULES_VERSION, RULESETS, shuffle } from './game.js';
 import { transact } from './db.js';
 import { HttpError } from './errors.js';
 
@@ -18,9 +18,9 @@ export async function createSession(pool, experimentId, body) {
   const linkOrder = shuffle(assignment.flatMap(pair => pair.players.map(player => player.token)));
   await transact(pool, async client => {
     const result = await client.query(
-      `INSERT INTO sessions(id, experiment_id, name, rehearsal)
-       SELECT $1,id,$3,$4 FROM experiments WHERE id=$2`,
-      [id, experimentId, name, body.rehearsal]
+      `INSERT INTO sessions(id, experiment_id, name, rehearsal, rules_version)
+       SELECT $1,id,$3,$4,$5 FROM experiments WHERE id=$2`,
+      [id, experimentId, name, body.rehearsal, CURRENT_RULES_VERSION]
     );
     if (!result.rowCount) throw new HttpError(404, 'Эксперимент не найден.');
     for (const [index, pair] of assignment.entries()) {
@@ -52,29 +52,49 @@ export async function sessionDetails(pool, id) {
      FROM sessions s WHERE s.id=$1`, [id]
   );
   if (!session) throw new HttpError(404, 'Сессия не найдена.');
-  return session;
+  return { ...session, total_rounds: RULESETS[session.rules_version].rounds };
 }
 
-export async function reportRows(pool, experimentId, sessionIds) {
+export async function reportRows(pool, experimentId, sessionIds, requestedVersion) {
   const { rows } = await pool.query(
-    `SELECT e.id AS experiment_id, e.name AS experiment_name,
-       s.id AS session_id, s.rehearsal, p.id AS pair_id, p.initial_budget, p.mode,
-       p.round AS next_round, u.id AS player_id, u.start_speed,
-       m.round, m.action, m.cost, m.gain, m.budget_after, m.speed_after
-     FROM experiments e LEFT JOIN sessions s ON s.experiment_id=e.id AND ($2::uuid[] IS NULL OR s.id=ANY($2))
+    `SELECT e.name AS experiment_name, s.id AS session_id, s.rehearsal, s.rules_version,
+       p.id AS pair_id, p.initial_budget, p.mode, p.round AS next_round, u.team, u.start_speed,
+       m.round, m.action, m.cost, m.gain, m.budget_after, m.speed_after,
+       CASE WHEN m.round IS NOT NULL THEN COALESCE(m.budget_after + m.cost, u.budget) END AS budget_before
+     FROM experiments e LEFT JOIN sessions s ON s.experiment_id=e.id AND
+       CASE WHEN $2::uuid[] IS NOT NULL THEN s.id=ANY($2)
+         ELSE s.rules_version=COALESCE($3::integer,
+           (SELECT max(rules_version) FROM sessions WHERE experiment_id=e.id)) END
      LEFT JOIN pairs p ON p.session_id=s.id LEFT JOIN players u ON u.pair_id=p.id
      LEFT JOIN moves m ON m.pair_id=p.id AND m.player_id=u.id
-     WHERE e.id=$1 ORDER BY s.id,p.number,u.start_speed DESC,m.round`, [experimentId, sessionIds]
+     WHERE e.id=$1 ORDER BY s.id,p.number,u.start_speed DESC,m.round`, [experimentId, sessionIds, requestedVersion]
   );
   if (!rows.length) throw new HttpError(404, 'Эксперимент не найден.');
-  if (sessionIds && new Set(rows.filter(row => row.session_id).map(row => row.session_id)).size !== sessionIds.length) {
+  const sessions = new Map(rows.filter(row => row.session_id).map(row => [row.session_id, row]));
+  if (sessionIds && sessions.size !== sessionIds.length) {
     throw new HttpError(404, 'Одна из сессий не найдена в этом эксперименте.');
   }
-  return rows;
+  const versions = new Set([...sessions.values()].map(row => row.rules_version));
+  if (versions.size > 1 || (versions.size && requestedVersion && !versions.has(requestedVersion))) {
+    throw new HttpError(400, 'Выберите сессии одной версии правил.');
+  }
+  return {
+    rows,
+    experiment: rows[0].experiment_name,
+    version: requestedVersion ?? rows[0].rules_version ?? CURRENT_RULES_VERSION,
+    pilot: sessions.size === 1,
+    rehearsalReport: sessionIds?.length === 1 && rows[0].rehearsal === true
+  };
+}
+
+function csvCell(value) {
+  if (value == null) return '';
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
 }
 
 export function exportCsv(rows) {
-  const header = 'session_id,pair_id,rehearsal,in_primary_analysis,initial_budget,mode,role,round,action,result,speed_gain,budget_remaining,speed_after';
+  const header = 'rules_version,session_id,pair_id,team,rehearsal,in_primary_analysis,initial_budget,mode,role,round,action,result,speed_gain,budget_before,budget_after,speed_after';
   const complete = new Map();
   for (const row of rows) {
     if (row.round !== 1 || row.gain === null) continue;
@@ -84,10 +104,11 @@ export function exportCsv(rows) {
     const result = row.gain === null ? 'pending' : row.action === 'breakthrough'
       ? (row.gain === 5 ? 'success' : 'failure') : 'resolved';
     return [
-      row.session_id, row.pair_id, row.rehearsal, !row.rehearsal && complete.get(row.session_id) === 10,
-      row.initial_budget, row.mode, row.start_speed === 2 ? 'leader' : 'trailer', row.round,
-      row.action, result, row.gain, row.budget_after, row.speed_after
-    ].join(',');
+      row.rules_version, row.session_id, row.pair_id, row.team, row.rehearsal,
+      !row.rehearsal && complete.get(row.session_id) === 10, row.initial_budget,
+      row.mode, row.start_speed === 2 ? 'leader' : 'trailer', row.round,
+      row.action, result, row.gain, row.budget_before, row.budget_after, row.speed_after
+    ].map(csvCell).join(',');
   });
   return [header, ...lines, ''].join('\r\n');
 }

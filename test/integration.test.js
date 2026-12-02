@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { randomBytes } from 'node:crypto';
-import { createPool } from '../src/db.js';
-import { CONDITIONS, TEAMS } from '../src/game.js';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createPool, transact } from '../src/db.js';
+import { conditionsFor, TEAMS } from '../src/game.js';
 
 const testUrl = process.env.TEST_DATABASE_URL;
 const password = randomBytes(24).toString('base64url');
@@ -51,7 +52,59 @@ async function startServer(databaseUrl) {
   };
 }
 
-test('PostgreSQL and HTTP acceptance flow', {
+async function seedOldDatabase(url) {
+  const pool = createPool(url);
+  const oldSchema = await readFile(new URL('../migrations/001_initial.sql', import.meta.url), 'utf8');
+  const experiment = randomUUID();
+  const session = randomUUID();
+  let activeLeader;
+  let activeTrailer;
+  let finishedLeader;
+  try {
+    await transact(pool, async client => {
+      await client.query(oldSchema);
+      await client.query('CREATE TABLE schema_migrations (name text PRIMARY KEY)');
+      await client.query("INSERT INTO schema_migrations VALUES ('001_initial.sql')");
+      await client.query("INSERT INTO experiments(id,name) VALUES ($1,'Проверка')", [experiment]);
+      await client.query("INSERT INTO sessions(id,experiment_id,name,rehearsal) VALUES ($1,$2,'Старая сессия',false)",
+        [session, experiment]);
+      const oldConditions = [[12, 'technical'], [8, 'tournament'], [8, 'technical'],
+        [8, 'tournament'], [12, 'tournament']];
+      for (const [index, [budget, mode]] of oldConditions.entries()) {
+        const pair = randomUUID();
+        const completedRounds = index === 4 ? 3 : 2;
+        await client.query('INSERT INTO pairs(id,session_id,number,initial_budget,mode,round) VALUES ($1,$2,$3,$4,$5,$6)',
+          [pair, session, index + 1, budget, mode, completedRounds + 1]);
+        for (const seat of [0, 1]) {
+          const start = seat === 0 ? 2 : 0;
+          const player = randomUUID();
+          const token = randomBytes(32).toString('base64url');
+          await client.query(
+            `INSERT INTO players (id,pair_id,session_id,team,token,link_order,start_speed,speed,budget,ready,points)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,true,$9)`,
+            [player, pair, session, TEAMS[index * 2 + seat], token, index * 2 + seat + 1, start, budget,
+              completedRounds === 3 ? (start === 2 ? 10 : 0) : null]);
+          for (let round = 1; round <= completedRounds; round++) {
+            await client.query(`INSERT INTO moves (pair_id,player_id,round,action,cost,gain,budget_after,speed_after)
+              VALUES ($1,$2,$3,'skip',0,0,$4,$5)`, [pair, player, round, budget, start]);
+          }
+          if (index === 0 && seat === 0) {
+            activeLeader = { token };
+            await client.query("INSERT INTO moves (pair_id,player_id,round,action) VALUES ($1,$2,3,'refine')",
+              [pair, player]);
+          }
+          if (index === 0 && seat === 1) activeTrailer = { token };
+          if (index === 4 && seat === 0) finishedLeader = { token };
+        }
+      }
+    });
+  } finally {
+    await pool.end();
+  }
+  return { experiment, session, activeLeader, activeTrailer, finishedLeader };
+}
+
+test('migration from a populated version 1 database and version 2 HTTP acceptance flow', {
   skip: testUrl ? false : 'Set TEST_DATABASE_URL to run the PostgreSQL acceptance flow',
   timeout: 90000
 }, async t => {
@@ -64,6 +117,7 @@ test('PostgreSQL and HTTP acceptance flow', {
     await base.query('DROP SCHEMA ' + schema + ' CASCADE');
     await base.end();
   });
+  const old = await seedOldDatabase(url);
   server = await startServer(url);
   let cookie;
   async function send(path, { status = 200, auth, body } = {}) {
@@ -101,8 +155,36 @@ test('PostgreSQL and HTTP acceptance flow', {
   await send('/api/play/state', { auth: 'x'.repeat(43), status: 404 });
   await send('/api/admin/login', { body: { password: 'wrong' }, status: 401 });
   await send('/api/admin/login', { body: { password } });
-  const experiment = await admin('/experiments', { body: { name: 'Проверка' }, status: 201 });
-  const root = '/experiments/' + experiment.id;
+  const root = '/experiments/' + old.experiment;
+  const oldDetails = await admin('/sessions/' + old.session);
+  assert.equal(oldDetails.rules_version, 1);
+  assert.equal(oldDetails.total_rounds, 3);
+  assert.equal(oldDetails.links[0], '/play#' + old.activeLeader.token);
+  const active = await play(old.activeLeader);
+  assert.equal(active.round, 3);
+  assert.equal(active.rules_version, 1);
+  assert.equal(active.initial_budget, 12);
+  assert.equal(active.history.length, 4);
+  assert.equal(active.accepted, 'refine');
+  assert.equal(active.you.points, null);
+  const finished = await play(old.finishedLeader);
+  assert.equal(finished.round, 4);
+  assert.equal(finished.you.points, 10);
+  assert.equal(finished.history.length, 6);
+  await move(old.activeLeader, 4, 'skip', 400);
+  await move(old.activeTrailer, 3, 'skip');
+  const oldFinal = await play(old.activeLeader);
+  assert.equal(oldFinal.round, 4);
+  assert.equal(oldFinal.you.points, 1);
+  assert.equal(oldFinal.you.budget, 10);
+  assert.equal(oldFinal.history.find(item => item.round === 3 && item.side === 'you').budgetBefore, 12);
+  assert.deepEqual(await play(old.finishedLeader), finished);
+  const oldReport = await admin(root + '/report');
+  assert.equal(oldReport.version, 1);
+  assert.equal(oldReport.tests.h1.p, 1);
+  assert.equal(oldReport.conditions.at(-1).budget, 12);
+  const oldCsv = await admin(root + '/export.csv?version=1');
+  assert.ok(oldCsv.split('\r\n').slice(1, -1).every(line => line.startsWith('1,' + old.session + ',')));
 
   async function newSession(name, rehearsal = false) {
     const { id } = await admin(root + '/sessions', { body: { name, rehearsal }, status: 201 });
@@ -116,16 +198,19 @@ test('PostgreSQL and HTTP acceptance flow', {
     return { id, path, details, players };
   }
 
-  const first = await newSession('Три раунда');
+  const first = await newSession('Четыре раунда');
+  assert.equal(first.details.rules_version, 2);
+  assert.equal(first.details.total_rounds, 4);
   assert.equal(first.details.pairs.length, 5);
   assert.equal(new Set(first.details.links).size, 10);
   assert.deepEqual(first.players.map(player => player.state.you.team).sort(), [...TEAMS].sort());
-  assert.deepEqual(CONDITIONS.map(({ budget, mode }) => first.details.pairs.filter(pair =>
+  assert.deepEqual(conditionsFor(2).map(({ budget, mode }) => first.details.pairs.filter(pair =>
     pair.initial_budget === budget && pair.mode === mode).length).sort(), [1, 1, 1, 2]);
   for (const pair of first.details.pairs) {
     const players = byPair(first, pair.number);
     assert.deepEqual(players.map(player => player.state.you.startSpeed).sort(), [0, 2]);
-    assert.ok(players.every(player => player.state.you.budget === pair.initial_budget));
+    assert.ok(players.every(player => player.state.you.budget === pair.initial_budget &&
+      player.state.rules_version === 2 && player.state.total_rounds === 4));
   }
 
   const special = first.details.pairs.find(pair => pair.initial_budget === 8);
@@ -166,16 +251,22 @@ test('PostgreSQL and HTTP acceptance flow', {
   await move(a, 3, 'refine', 422);
   assert.equal((await play(a)).accepted, null);
   await twoMoves(first.players, 3, 'skip');
+  const beforeFinal = await Promise.all(first.players.map(player => play(player)));
+  assert.ok(beforeFinal.every(state => state.round === 4 && state.you.points === null));
+  await twoMoves(first.players, 4, 'skip');
+  await move(a, 5, 'skip', 400);
   const completed = await Promise.all(first.players.map(player => play(player)));
   for (const state of completed) {
-    assert.equal(state.round, 4);
-    assert.equal(state.history.length, 6);
+    assert.equal(state.round, 5);
+    assert.equal(state.history.length, 8);
     assert.equal(state.you.budget, state.initial_budget - 8);
     const expected = state.mode === 'technical' ? state.you.speed - state.you.startSpeed :
       state.you.speed === state.opponent.speed ? 5 : state.you.speed > state.opponent.speed ? 10 : 0;
     assert.equal(state.you.points, expected);
   }
-  assert.ok((await admin(first.path)).pairs.every(pair => pair.round === 4));
+  assert.deepEqual((await move(a, 4, 'skip')).accepted, { round: 4, action: 'skip' });
+  assert.deepEqual(await play(a), completed[first.players.indexOf(a)]);
+  assert.ok((await admin(first.path)).pairs.every(pair => pair.round === 5));
 
   const second = await newSession('Выбывание после первого раунда');
   const rehearsal = await newSession('Репетиция', true);
@@ -192,9 +283,11 @@ test('PostgreSQL and HTTP acceptance flow', {
 
   const pilot = await admin(root + '/report?sessions=' + first.id);
   assert.equal(pilot.pilot, true);
+  assert.equal(pilot.version, 2);
   assert.equal(pilot.assigned, 10);
   const combined = await admin(root + '/report');
   assert.equal(combined.pilot, false);
+  assert.equal(combined.version, 2);
   assert.equal(combined.assigned, 30);
   assert.equal(combined.firstRoundsCompleted, 11);
   assert.equal(combined.pairs, 10);
@@ -202,25 +295,46 @@ test('PostgreSQL and HTTP acceptance flow', {
   assert.equal(combined.includedSessions, 2);
   assert.equal(combined.excludedSessions, 1);
   assert.equal(combined.rehearsals, 1);
-  const rounds = [0, 1, 2].map(index => combined.conditions.reduce((total, condition) =>
+  const rounds = [0, 1, 2, 3].map(index => combined.conditions.reduce((total, condition) =>
     total + condition.rounds[index].players, 0));
-  assert.deepEqual(rounds, [20, 10, 10]);
-  assert.ok(Object.values(combined.tests).every(item => item.adjustedP >= item.p));
+  assert.deepEqual(rounds, [20, 10, 10, 10]);
+  assert.deepEqual(combined.completed, { matches: 5, average: 4 });
+  assert.equal(combined.tests.h1Overall, 1);
+  assert.ok(combined.conditions.every(condition => condition.rounds[1].players === condition.rounds[1].affordable));
+  assert.ok(combined.conditions.every(condition => condition.rounds[2].affordable === 0));
+  const legacyView = await admin(root + '/report?version=1');
+  assert.deepEqual(legacyView, oldReport);
+  await admin(root + '/report?sessions=' + [first.id, old.session].join(','), { status: 400 });
   const selected = await admin(root + '/report?sessions=' + [second.id, rehearsal.id].join(','));
   assert.equal(selected.includedSessions, 1);
   assert.equal(selected.rehearsals, 1);
+  const rehearsalReport = await admin(root + '/report?sessions=' + rehearsal.id);
+  assert.equal(rehearsalReport.pilot, true);
+  assert.equal(rehearsalReport.rehearsalReport, true);
+  assert.equal(rehearsalReport.pairs, 5);
+  assert.equal(rehearsalReport.tests.h2.p, null);
+  assert.equal(rehearsalReport.tests.h2.actions.breakthrough.share, 1);
 
   const csv = await admin(root + '/export.csv');
   const [header, ...lines] = csv.trimEnd().split('\r\n');
-  assert.equal(lines.length, 53);
-  assert.match(header, /session_id,pair_id,rehearsal,in_primary_analysis/);
-  assert.ok(!header.includes('token') && !header.includes('player_id') && !header.includes('team'));
+  assert.equal(lines.length, 63);
+  assert.match(header, /^rules_version,session_id,pair_id,team,/);
+  assert.match(header, /budget_before,budget_after/);
+  assert.ok(!header.includes('token') && !header.includes('player_id'));
   assert.ok(!first.details.links.some(link => csv.includes(link.split('#')[1])));
-  assert.ok(lines.some(line => line.includes(',refine,pending,,,') && line.startsWith(incomplete.id)));
-  assert.equal(lines.filter(line => line.startsWith(rehearsal.id) && line.includes(',true,false,')).length, 10);
-  assert.equal(lines.filter(line => line.includes(',false,true,')).length, 40);
+  const records = lines.map(line => Object.fromEntries(header.split(',').map((column, i) => [column, line.split(',')[i]])));
+  assert.ok(records.every(row => row.rules_version === '2' && TEAMS.includes(row.team)));
+  const pendingExport = records.find(row => row.result === 'pending');
+  assert.equal(pendingExport.session_id, incomplete.id);
+  assert.equal(pendingExport.action, 'refine');
+  assert.equal(pendingExport.budget_before, pendingExport.initial_budget);
+  assert.equal(pendingExport.budget_after, '');
+  assert.equal(records.filter(row => row.session_id === rehearsal.id && row.in_primary_analysis === 'false').length, 10);
+  assert.equal(records.filter(row => row.in_primary_analysis === 'true').length, 50);
+  assert.ok(records.filter(row => row.action === 'breakthrough').every(row =>
+    Number(row.budget_before) - Number(row.budget_after) === 4));
   const oneCsv = await admin(root + '/export.csv?sessions=' + first.id);
-  assert.equal(oneCsv.trimEnd().split('\r\n').length, 31);
+  assert.equal(oneCsv.trimEnd().split('\r\n').length, 41);
   const other = await admin('/experiments', { body: { name: 'Второй эксперимент' }, status: 201 });
   await admin('/experiments/' + other.id + '/report?sessions=' + first.id, { status: 404 });
 });

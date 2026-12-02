@@ -5,9 +5,18 @@ export const TEAMS = [
   'Alpine', 'Haas F1 Team', 'Audi', 'Williams', 'Aston Martin'
 ];
 
-export const CONDITIONS = [8, 12].flatMap(budget =>
-  ['technical', 'tournament'].map(mode => ({ budget, mode }))
-);
+export const RULESETS = Object.freeze({
+  1: { rounds: 3, budgets: [8, 12] },
+  2: { rounds: 4, budgets: [8, 10] }
+});
+
+export const CURRENT_RULES_VERSION = 2;
+
+export function conditionsFor(version) {
+  return RULESETS[version].budgets.flatMap(budget =>
+    ['technical', 'tournament'].map(mode => ({ budget, mode }))
+  );
+}
 
 export const ACTIONS = Object.freeze({ skip: 0, refine: 2, breakthrough: 4 });
 
@@ -22,7 +31,8 @@ export function shuffle(items, draw = randomInt) {
 
 export function assignSession(draw = randomInt) {
   const teams = shuffle(TEAMS, draw);
-  const conditions = shuffle([...CONDITIONS, CONDITIONS[draw(CONDITIONS.length)]], draw);
+  const base = conditionsFor(CURRENT_RULES_VERSION);
+  const conditions = shuffle([...base, base[draw(base.length)]], draw);
   return conditions.map((condition, index) => {
     const leader = draw(2);
     return {

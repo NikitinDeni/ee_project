@@ -1,6 +1,7 @@
 import express from 'express';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { RULESETS } from './game.js';
 import { HttpError } from './errors.js';
 import { createSession, exportCsv, reportRows, requiredName, sessionDetails } from './host.js';
 import { participantState, setReady, submitMove } from './participant.js';
@@ -20,6 +21,14 @@ function selectedSessions(value) {
   if (value === undefined) return null;
   if (typeof value !== 'string') throw new HttpError(400, 'Некорректный список сессий.');
   return [...new Set(value.split(',').map(verifyId))];
+}
+
+function selectedVersion(value) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !Object.hasOwn(RULESETS, value)) {
+    throw new HttpError(400, 'Некорректная версия правил.');
+  }
+  return Number(value);
 }
 
 function digest(value) {
@@ -133,13 +142,13 @@ export function createApp(pool, { password, secure = false, draw } = {}) {
     res.json(session);
   });
   admin.get('/experiments/:id/report', async (req, res) => {
-    const sessions = selectedSessions(req.query.sessions);
-    const rows = await reportRows(pool, verifyId(req.params.id), sessions);
-    const count = new Set(rows.filter(row => row.session_id).map(row => row.session_id)).size;
-    res.json(buildReport(rows, count === 1));
+    const scope = await reportRows(pool, verifyId(req.params.id),
+      selectedSessions(req.query.sessions), selectedVersion(req.query.version));
+    res.json(buildReport(scope));
   });
   admin.get('/experiments/:id/export.csv', async (req, res) => {
-    const rows = await reportRows(pool, verifyId(req.params.id), selectedSessions(req.query.sessions));
+    const { rows } = await reportRows(pool, verifyId(req.params.id),
+      selectedSessions(req.query.sessions), selectedVersion(req.query.version));
     res.attachment('innovation-grid.csv').type('text/csv; charset=utf-8').send(exportCsv(rows));
   });
 

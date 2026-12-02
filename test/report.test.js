@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assignSession, CONDITIONS, resolveAction, score, TEAMS } from '../src/game.js';
+import { assignSession, conditionsFor, resolveAction, score, TEAMS } from '../src/game.js';
 import { buildReport } from '../src/report.js';
+
+const CONDITIONS = conditionsFor(2);
 
 test('randomization produces all four possible repetitions, unique teams and opposite roles', () => {
   for (const [duplicate, condition] of CONDITIONS.entries()) {
@@ -43,13 +45,17 @@ function fixture(sessionId, { rehearsal = false, incomplete = false } = {}) {
     return {
       experiment_name: 'Пилот', session_id: sessionId, pair_id: i, rehearsal, initial_budget, mode,
       next_round: resolved ? 2 : 1, start_speed: seat === 0 ? 2 : 0, round: 1,
-      action: y ? 'breakthrough' : 'skip', gain: resolved ? 0 : null
+      action: y ? 'breakthrough' : 'skip', gain: resolved ? 0 : null, budget_before: initial_budget
     };
   }));
 }
 
+function sampleReport(rows, { version = 1, pilot = false, rehearsalReport = false } = {}) {
+  return buildReport({ rows, experiment: 'Пилот', version, pilot, rehearsalReport });
+}
+
 test('exact five-pair fixture with a two-against-one comparison and Holm correction', () => {
-  const { tests, conditions, pilot } = buildReport(fixture('a'), true);
+  const { tests, conditions, pilot } = sampleReport(fixture('a'), { pilot: true });
   assert.equal(pilot, true);
   assert.ok(Math.abs(tests.h1.effect - 200 / 3) < 1e-10);
   assert.equal(tests.h1.p, 2 / 8);
@@ -58,13 +64,13 @@ test('exact five-pair fixture with a two-against-one comparison and Holm correct
   assert.equal(tests.h3.effect, -50);
   assert.equal(tests.h3.p, 1 / 6);
   assert.ok(Object.values(tests).every(result => result.adjustedP === 0.5));
-  assert.deepEqual(conditions[1].rounds[0], { round: 1, players: 4, breakthroughs: 2 });
+  assert.deepEqual(conditions[1].rounds[0], { round: 1, players: 4, affordable: 4, breakthroughs: 2 });
 });
 
 test('combined sample retains round-one data, excludes rehearsals and incomplete sessions', () => {
   const rows = [...fixture('a'), ...fixture('b'), ...fixture('c', { rehearsal: true }),
     ...fixture('d', { incomplete: true })];
-  const report = buildReport(rows, false);
+  const report = sampleReport(rows);
   assert.equal(report.assigned, 30);
   assert.equal(report.firstRoundsCompleted, 14);
   assert.equal(report.includedSessions, 2);
@@ -79,11 +85,61 @@ test('combined sample retains round-one data, excludes rehearsals and incomplete
 
 test('large samples use seeded Monte Carlo with the plus-one correction', () => {
   const rows = Array.from({ length: 10 }, (_, i) => fixture(String(i))).flat();
-  const report = buildReport(rows, false);
-  assert.deepEqual(buildReport(rows, false).tests, report.tests);
+  const report = sampleReport(rows);
+  assert.deepEqual(sampleReport(rows).tests, report.tests);
   for (const item of Object.values(report.tests)) {
     assert.equal(item.method, 'monte_carlo');
     assert.equal(item.permutations, 30000);
     assert.ok(item.p >= 1 / 30001);
   }
+});
+
+function nextFixture(sessionId, tournament8, tournament10, rehearsal = false) {
+  return [
+    ...tournament8.map(actions => [8, 'tournament', actions]),
+    [10, 'tournament', tournament10],
+    [8, 'technical', ['skip', 'refine']],
+    [10, 'technical', ['skip', 'refine']]
+  ].flatMap(([initial_budget, mode, actions], pair_id) => actions.map((action, seat) => ({
+    session_id: sessionId, pair_id, rehearsal, initial_budget, mode, next_round: 2,
+    start_speed: seat === 0 ? 2 : 0, round: 1, action, gain: 0, budget_before: initial_budget
+  })));
+}
+
+test('version 2 uses exact paired tests by budget and a separate test among leaders', () => {
+  const rows = [
+    ...nextFixture('a', [['refine', 'breakthrough'], ['skip', 'skip']], ['refine', 'breakthrough']),
+    ...nextFixture('b', [['refine', 'breakthrough'], ['breakthrough', 'breakthrough']], ['breakthrough', 'refine'])
+  ];
+  const { tests } = sampleReport(rows, { version: 2 });
+  assert.deepEqual(tests.h1, [
+    { budget: 8, pairs: 4, discordant: 2, effect: 50, p: 0.25 },
+    { budget: 10, pairs: 2, discordant: 2, effect: 0, p: 0.75 }
+  ]);
+  assert.equal(tests.h1Overall, 0.75);
+  assert.deepEqual(tests.h2, {
+    leaders: 4, actions: {
+      skip: { count: 1, share: 0.25 },
+      refine: { count: 2, share: 0.5 },
+      breakthrough: { count: 1, share: 0.25 }
+    }, testCount: 3, effect: 25, p: 0.5
+  });
+});
+
+test('one rehearsal can report observed pairs with ties and missing comparisons', () => {
+  const rows = nextFixture('a', [['breakthrough', 'breakthrough']], ['refine', 'skip'], true)
+    .filter(row => row.mode === 'tournament' && row.initial_budget === 8);
+  const scope = { version: 2, pilot: true, rehearsalReport: true };
+  const report = sampleReport(rows, scope);
+  assert.equal(report.rehearsalReport, true);
+  assert.deepEqual(report.tests.h1, [
+    { budget: 8, pairs: 1, discordant: 0, effect: 0, p: 1 },
+    { budget: 10, pairs: 0, discordant: 0, effect: null, p: null }
+  ]);
+  assert.equal(report.tests.h1Overall, null);
+  assert.equal(report.tests.h2.leaders, 1);
+  assert.equal(report.tests.h2.actions.breakthrough.share, 1);
+  assert.equal(report.tests.h2.effect, 0);
+  assert.equal(report.tests.h2.p, null);
+  assert.equal(sampleReport(rows, { ...scope, rehearsalReport: false }).pairs, 0);
 });

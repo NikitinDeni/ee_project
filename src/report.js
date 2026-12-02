@@ -1,4 +1,4 @@
-import { CONDITIONS } from './game.js';
+import { ACTIONS, conditionsFor, RULESETS } from './game.js';
 
 const EXACT_LIMIT = 100_000;
 const DRAWS = 30_000;
@@ -86,6 +86,7 @@ function stratifiedTest(sessions, key, levels, treated, twoSided = false) {
       const pairs = [...session.pairs.values()].filter(pair => pair[key] === level);
       const left = pairs.filter(treated).map(pair => pair.y);
       const right = pairs.filter(pair => !treated(pair)).map(pair => pair.y);
+      if (!left.length || !right.length) continue;
       observed.push(mean(left) - mean(right));
       permutations.push(differences([...left, ...right], left.length));
     }
@@ -93,7 +94,82 @@ function stratifiedTest(sessions, key, levels, treated, twoSided = false) {
   return permutationTest(observed, permutations, twoSided);
 }
 
-export function buildReport(rows, pilot) {
+function legacyTests(sessions, pairs) {
+  for (const pair of pairs) pair.y = mean(pair.first.map(move => Number(move.action === 'breakthrough')));
+  const roleDifferences = pairs.filter(pair => pair.mode === 'tournament').map(roleDifference);
+  return holm({
+    h1: permutationTest(roleDifferences, roleDifferences.map(value => [value, -value])),
+    h2: stratifiedTest(sessions, 'budget', [8, 12], pair => pair.mode === 'tournament'),
+    h3: stratifiedTest(sessions, 'mode', ['technical', 'tournament'], pair => pair.budget === 8, true)
+  });
+}
+
+function roleDifference(pair) {
+  const leader = pair.first.find(move => move.start_speed === 2);
+  const trailer = pair.first.find(move => move.start_speed === 0);
+  return Number(trailer.action === 'breakthrough') - Number(leader.action === 'breakthrough');
+}
+
+function binomialUpperTail(successes, trials) {
+  if (!successes) return 1;
+  // Normalize coefficients relative to the mode to avoid overflow in n choose k.
+  const center = Math.floor(trials / 2);
+  let total = 1;
+  let tail = Number(center >= successes);
+  let weight = 1;
+  for (let k = center - 1; k >= 0; k--) {
+    weight *= (k + 1) / (trials - k);
+    total += weight;
+    if (k >= successes) tail += weight;
+  }
+  weight = 1;
+  for (let k = center + 1; k <= trials; k++) {
+    weight *= (trials - k + 1) / k;
+    total += weight;
+    if (k >= successes) tail += weight;
+  }
+  return tail / total;
+}
+
+function pilotTests(pairs) {
+  const tournament = pairs.filter(pair => pair.mode === 'tournament');
+  const h1 = RULESETS[2].budgets.map(budget => {
+    const differences = tournament.filter(pair => pair.budget === budget).map(roleDifference);
+    const positive = differences.filter(value => value > 0).length;
+    const discordant = differences.filter(value => value !== 0).length;
+    return {
+      budget, pairs: differences.length, discordant,
+      effect: differences.length ? mean(differences) * 100 : null,
+      p: differences.length ? binomialUpperTail(positive, discordant) : null
+    };
+  });
+
+  const leaders = tournament.filter(pair => pair.budget === 8)
+    .map(pair => pair.first.find(move => move.start_speed === 2).action);
+  const actions = Object.fromEntries(Object.keys(ACTIONS).map(action => {
+    const count = leaders.filter(choice => choice === action).length;
+    return [action, { count, share: leaders.length ? count / leaders.length : null }];
+  }));
+  const testCount = actions.refine.count + actions.skip.count;
+  return {
+    h1,
+    h1Overall: h1.every(result => result.p !== null) ? Math.max(...h1.map(result => result.p)) : null,
+    h2: {
+      leaders: leaders.length, actions, testCount,
+      effect: leaders.length ? (actions.refine.count - actions.skip.count) * 100 / leaders.length : null,
+      p: testCount ? binomialUpperTail(actions.refine.count, testCount) : null
+    }
+  };
+}
+
+function completedMatches(pairs, totalRounds) {
+  const completed = pairs.filter(pair => pair.nextRound > totalRounds);
+  const breakthroughs = completed.reduce((count, pair) =>
+    count + pair.moves.filter(move => move.action === 'breakthrough').length, 0);
+  return { matches: completed.length, average: completed.length ? breakthroughs / completed.length : null };
+}
+
+export function buildReport({ rows, experiment, version, pilot, rehearsalReport }) {
   const sessions = new Map();
   for (const row of rows) {
     if (!row.session_id) continue;
@@ -103,52 +179,51 @@ export function buildReport(rows, pilot) {
     const session = sessions.get(row.session_id);
     if (!session.pairs.has(row.pair_id)) {
       session.pairs.set(row.pair_id, {
-        budget: row.initial_budget, mode: row.mode, nextRound: row.next_round, moves: []
+        budget: row.initial_budget, mode: row.mode, nextRound: row.next_round, first: [], moves: []
       });
     }
-    if (row.gain !== null) session.pairs.get(row.pair_id).moves.push(row);
+    if (row.gain === null) continue;
+    const pair = session.pairs.get(row.pair_id);
+    pair.moves.push(row);
+    if (row.round === 1) pair.first.push(row);
   }
-  const main = [...sessions.values()].filter(session => !session.rehearsal);
-  const allPairs = main.flatMap(session => [...session.pairs.values()]);
-  const included = main.filter(session =>
-    session.pairs.size === 5 && [...session.pairs.values()].every(pair => pair.nextRound > 1)
-  );
-  const includedPairs = included.flatMap(session => [...session.pairs.values()]);
-  for (const pair of includedPairs) {
-    const first = pair.moves.filter(move => move.round === 1);
-    pair.y = mean(first.map(move => Number(move.action === 'breakthrough')));
-    pair.roleDifference =
-      Number(first.find(move => move.start_speed === 0).action === 'breakthrough') -
-      Number(first.find(move => move.start_speed === 2).action === 'breakthrough');
-  }
-  const roleDifferences = includedPairs.filter(pair => pair.mode === 'tournament').map(pair => pair.roleDifference);
-  const tests = holm({
-    h1: permutationTest(roleDifferences, roleDifferences.map(value => [value, -value])),
-    h2: stratifiedTest(included, 'budget', [8, 12], pair => pair.mode === 'tournament'),
-    h3: stratifiedTest(included, 'mode', ['technical', 'tournament'], pair => pair.budget === 8, true)
+  const eligible = [...sessions.values()].filter(session => session.rehearsal === rehearsalReport);
+  const allPairs = eligible.flatMap(session => [...session.pairs.values()]);
+  const included = eligible.flatMap(session => {
+    const pairs = [...session.pairs].filter(([, pair]) => pair.first.length === 2);
+    const qualifies = rehearsalReport ? pairs.length > 0 : pairs.length === 5;
+    return qualifies ? [{ pairs: new Map(pairs) }] : [];
   });
-  const conditions = CONDITIONS.map(condition => {
+  const includedPairs = included.flatMap(session => [...session.pairs.values()]);
+  const totalRounds = RULESETS[version].rounds;
+  const conditions = conditionsFor(version).map(condition => {
     const pairs = includedPairs.filter(pair => pair.budget === condition.budget && pair.mode === condition.mode);
     return {
       ...condition,
       pairs: pairs.length,
-      rounds: [1, 2, 3].map(round => {
+      completed: completedMatches(pairs, totalRounds),
+      rounds: Array.from({ length: totalRounds }, (_, index) => {
+        const round = index + 1;
         const moves = pairs.flatMap(pair => pair.moves).filter(move => move.round === round);
-        return { round, players: moves.length, breakthroughs: moves.filter(move => move.action === 'breakthrough').length };
+        return {
+          round, players: moves.length,
+          affordable: moves.filter(move => move.budget_before >= ACTIONS.breakthrough).length,
+          breakthroughs: moves.filter(move => move.action === 'breakthrough').length
+        };
       })
     };
   });
   return {
-    experiment: rows[0].experiment_name,
-    pilot,
+    experiment, version, pilot, rehearsalReport,
     assigned: allPairs.length * 2,
-    firstRoundsCompleted: allPairs.filter(pair => pair.nextRound > 1).length,
+    firstRoundsCompleted: allPairs.filter(pair => pair.first.length === 2).length,
     includedSessions: included.length,
-    excludedSessions: main.length - included.length,
-    rehearsals: sessions.size - main.length,
+    excludedSessions: eligible.length - included.length,
+    rehearsals: rehearsalReport ? 0 : sessions.size - eligible.length,
     participants: includedPairs.length * 2,
     pairs: includedPairs.length,
     conditions,
-    tests
+    completed: completedMatches(includedPairs, totalRounds),
+    tests: version === 1 ? legacyTests(included, includedPairs) : pilotTests(includedPairs)
   };
 }

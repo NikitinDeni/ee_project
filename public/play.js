@@ -1,6 +1,7 @@
 import { $, ACTIONS, MODES, errorText, escape, message, request } from './shared.js';
 
 const token = location.hash.slice(1);
+window.addEventListener('hashchange', () => location.reload());
 const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
 const game = $('game');
 let rendered = '';
@@ -24,13 +25,13 @@ function teamCard(seat, title) {
   </article>`;
 }
 
-function quiz() {
+function quiz(state) {
   return `<section class="panel stack">
     <h2>Правила матча</h2>
-    <p>У вас один соперник и три раунда. В каждом раунде выберите одно действие в пределах бюджета.</p>
+    <p>Вы играете с одним соперником. Раундов в матче — ${state.total_rounds}. В каждом раунде выберите одно действие в пределах бюджета.</p>
     <ul class="rules">${Object.values(ACTIONS).map(action =>
       `<li><strong>${action.name}</strong><span>Цена ${action.cost} · ${action.rule}</span></li>`).join('')}</ul>
-    <p>Цена списывается даже при неудаче. Попытки прорыва независимы. Скорость и бюджет переходят в следующий раунд. После третьего раунда остаток бюджета не приносит баллов.</p>
+    <p>Цена списывается даже при неудаче. Попытки прорыва независимы. Скорость и бюджет переходят в следующий раунд. В конце матча остаток бюджета не приносит баллов.</p>
     <p>Подтверждённый ход фиксируется. Сервер покажет оба хода и их исходы после выбора обоих участников.</p>
     <form id="quiz" class="stack section-divider">
       <h2>Контрольные вопросы</h2>
@@ -75,10 +76,10 @@ function roundForm(state) {
 function history(state) {
   if (!state.history.length) return '';
   return `<section class="panel stack"><h2>История матча</h2><div class="table-wrap">
-    <table><thead><tr><th>Раунд</th><th>Команда</th><th>Ход</th><th>Прирост</th><th>Скорость</th><th>Бюджет</th></tr></thead>
+    <table><thead><tr><th>Раунд</th><th>Команда</th><th>Ход</th><th>Прирост</th><th>Скорость</th><th>Бюджет до и после</th></tr></thead>
     <tbody>${state.history.map(move => `<tr><td>${move.round}</td><td>${escape(state[move.side].team)}</td>
       <td>${ACTIONS[move.action].name}${move.action === 'breakthrough' ? (move.gain ? ' · успех' : ' · неудача') : ''}</td>
-      <td>+${move.gain}</td><td>${move.speed}</td><td>${move.budget}</td></tr>`).join('')}</tbody></table>
+      <td>+${move.gain}</td><td>${move.speed}</td><td>${move.budgetBefore} → ${move.budget}</td></tr>`).join('')}</tbody></table>
   </div></section>`;
 }
 
@@ -87,17 +88,17 @@ function render(state) {
   const signature = JSON.stringify({ ...state, opponent: { ...state.opponent, ready: state.you.ready && state.opponent.ready } });
   if (signature === rendered) return;
   rendered = signature;
-  const complete = state.round === 4;
+  const complete = state.round > state.total_rounds;
   const ready = state.you.ready && state.opponent.ready;
   const title = complete ? 'Матч завершён' : state.closed_at ? 'Сессия закрыта' :
-    ready ? 'Раунд ' + state.round + ' из 3' : 'Подготовка к матчу';
+    ready ? 'Раунд ' + state.round + ' из ' + state.total_rounds : 'Подготовка к матчу';
   const waiting = state.accepted
     ? 'Ваш ход принят, ждём соперника. Ваш выбор — «' + ACTIONS[state.accepted].name + '».'
     : 'Вы готовы. Ждём, пока соперник ответит на контрольные вопросы.';
   let main = '';
-  if (complete) main = `<section class="panel result"><div class="muted">Ваши итоговые баллы</div><strong>${state.you.points}</strong></section>`;
+  if (complete) main = `<section class="panel result"><div class="muted">Ваши итоговые баллы</div><strong>${state.you.points}</strong><p>Сыграно раундов — ${state.total_rounds}.</p></section>`;
   else if (state.closed_at) main = '<p class="panel status">Ведущий завершил сессию.</p>';
-  else if (!state.you.ready) main = quiz();
+  else if (!state.you.ready) main = quiz(state);
   else if (!ready || state.accepted) main = `<p class="panel status" role="status">${waiting}</p>`;
   else main = roundForm(state);
 

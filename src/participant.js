@@ -1,10 +1,10 @@
-import { ACTIONS, resolveAction, score } from './game.js';
+import { ACTIONS, resolveAction, RULESETS, score } from './game.js';
 import { transact } from './db.js';
 import { HttpError } from './errors.js';
 
 export async function participantState(pool, playerId) {
   const { rows: [state] } = await pool.query(
-    `SELECT s.rehearsal, s.closed_at, p.number, p.initial_budget, p.mode, p.round,
+    `SELECT s.rehearsal, s.closed_at, s.rules_version, p.number, p.initial_budget, p.mode, p.round,
        jsonb_build_object('team', me.team, 'startSpeed', me.start_speed, 'speed', me.speed,
          'budget', me.budget, 'ready', me.ready, 'points', me.points) AS you,
        jsonb_build_object('team', rival.team, 'startSpeed', rival.start_speed,
@@ -13,20 +13,20 @@ export async function participantState(pool, playerId) {
        COALESCE((SELECT jsonb_agg(jsonb_build_object('round', m.round,
            'side', CASE WHEN m.player_id=me.id THEN 'you' ELSE 'opponent' END,
            'action', m.action, 'cost', m.cost, 'gain', m.gain,
-           'budget', m.budget_after, 'speed', m.speed_after)
+           'budgetBefore', m.budget_after + m.cost, 'budget', m.budget_after, 'speed', m.speed_after)
            ORDER BY m.round, (m.player_id=me.id) DESC)
          FROM moves m WHERE m.pair_id=p.id AND m.gain IS NOT NULL), '[]'::jsonb) AS history
      FROM players me JOIN pairs p ON p.id=me.pair_id
      JOIN players rival ON rival.pair_id=p.id AND rival.id<>me.id
      JOIN sessions s ON s.id=p.session_id WHERE me.id=$1`, [playerId]
   );
-  return state;
+  return { ...state, total_rounds: RULESETS[state.rules_version].rounds };
 }
 
 async function lockMatch(client, player) {
   // A shared session lock allows parallel pairs but serializes moves with session closure.
   const { rows: [session] } = await client.query(
-    'SELECT closed_at FROM sessions WHERE id=$1 FOR SHARE', [player.session_id]
+    'SELECT closed_at, rules_version FROM sessions WHERE id=$1 FOR SHARE', [player.session_id]
   );
   const { rows: [pair] } = await client.query(
     'SELECT * FROM pairs WHERE id=$1 FOR UPDATE', [player.pair_id]
@@ -54,11 +54,13 @@ export async function setReady(pool, player, answers) {
 
 export async function submitMove(pool, player, input, draw) {
   const { round, action } = input ?? {};
-  if (!Number.isInteger(round) || round < 1 || round > 3 || typeof action !== 'string' || !Object.hasOwn(ACTIONS, action)) {
+  if (!Number.isInteger(round) || round < 1 || typeof action !== 'string' || !Object.hasOwn(ACTIONS, action)) {
     throw new HttpError(400, 'Укажите раунд и допустимое действие.');
   }
   return transact(pool, async client => {
     const { session, pair } = await lockMatch(client, player);
+    const totalRounds = RULESETS[session.rules_version].rounds;
+    if (round > totalRounds) throw new HttpError(400, 'Такого раунда нет в этой версии правил.');
     const { rows: [existing] } = await client.query(
       'SELECT action FROM moves WHERE pair_id=$1 AND player_id=$2 AND round=$3',
       [pair.id, player.id, round]
@@ -80,19 +82,19 @@ export async function submitMove(pool, player, input, draw) {
       'SELECT player_id, action FROM moves WHERE pair_id=$1 AND round=$2 ORDER BY player_id',
       [pair.id, round]
     );
-    if (moves.length === 2) await finishRound(client, pair, players, moves, draw);
+    if (moves.length === 2) await finishRound(client, pair, players, moves, totalRounds, draw);
     return { round, action };
   });
 }
 
-async function finishRound(client, pair, players, moves, draw) {
+async function finishRound(client, pair, players, moves, totalRounds, draw) {
   const outcomes = players.map(player => {
     const { action } = moves.find(move => move.player_id === player.id);
     return { ...player, ...resolveAction(player, action, draw) };
   });
   for (const [index, player] of outcomes.entries()) {
     const { id, cost, gain, budget, speed } = player;
-    const points = pair.round === 3 ? score(pair.mode, player, outcomes[1 - index]) : null;
+    const points = pair.round === totalRounds ? score(pair.mode, player, outcomes[1 - index]) : null;
     await client.query(
       `UPDATE moves SET cost=$4, gain=$5, budget_after=$6, speed_after=$7
        WHERE pair_id=$1 AND player_id=$2 AND round=$3`,
