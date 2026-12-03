@@ -4,7 +4,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { fileURLToPath } from 'node:url';
 import { RULESETS } from './game.js';
 import { HttpError } from './errors.js';
-import { createSession, exportCsv, reportRows, requiredName, sessionDetails } from './host.js';
+import { createSession, exportCsv, reportRows, requiredName, sessionDetails, startSession } from './host.js';
 import { participantState, setReady, submitMove } from './participant.js';
 import { buildReport } from './report.js';
 import {
@@ -164,6 +164,10 @@ export function createApp(pool, { password, secure = false, publicBaseUrl, draw 
   }
 
   admin.get('/sessions/:id', sendSession);
+  admin.post('/sessions/:id/start', async (req, res) => {
+    await startSession(pool, verifyId(req.params.id));
+    await sendSession(req, res);
+  });
   admin.post('/sessions/:id/recruitment', async (req, res) => {
     if (typeof req.body?.open !== 'boolean') throw new HttpError(400, 'Укажите действие для набора.');
     await setRecruitment(pool, verifyId(req.params.id), req.body.open);

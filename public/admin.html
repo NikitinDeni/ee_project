@@ -53,7 +53,11 @@
           <section class="stack section-divider" aria-labelledby="recruitment-title">
             <h3 id="recruitment-title">Вход по QR-коду</h3>
             <p id="recruitment-status" role="status"></p>
-            <div class="toolbar"><button id="recruitment-toggle" type="button">Открыть набор</button></div>
+            <div class="toolbar">
+              <button id="recruitment-toggle" type="button">Открыть набор</button>
+              <button id="start-session" type="button" aria-describedby="start-hint" hidden>Начать с 0 участниками</button>
+            </div>
+            <p id="start-hint" class="muted" role="status" hidden></p>
             <div id="join-share" class="stack" hidden>
               <img id="join-qr" class="join-qr" width="512" height="512" alt="QR-код общей ссылки на сессию">
               <label>Общая ссылка<input id="join-url" type="url" readonly></label>

@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { assignSession, CURRENT_RULES_VERSION, RULESETS, shuffle } from './game.js';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { assignMatches, CURRENT_RULES_VERSION, RULESETS, shuffle, TEAMS } from './game.js';
 import { transact } from './db.js';
 import { HttpError } from './errors.js';
 
@@ -14,40 +14,65 @@ export async function createSession(pool, experimentId, body) {
   const name = requiredName(body?.name);
   if (typeof body.rehearsal !== 'boolean') throw new HttpError(400, 'Укажите тип сессии.');
   const id = randomUUID();
-  const assignment = assignSession();
-  const linkOrder = shuffle(assignment.flatMap(pair => pair.players.map(player => player.token)));
   await transact(pool, async client => {
     const result = await client.query(
-      `INSERT INTO sessions(id, experiment_id, name, rehearsal, rules_version)
-       SELECT $1,id,$3,$4,$5 FROM experiments WHERE id=$2`,
+      `INSERT INTO sessions(id, experiment_id, name, rehearsal, rules_version, starts_manually, started_pairs)
+       SELECT $1,id,$3,$4,$5,true,0 FROM experiments WHERE id=$2`,
       [id, experimentId, name, body.rehearsal, CURRENT_RULES_VERSION]
     );
     if (!result.rowCount) throw new HttpError(404, 'Эксперимент не найден.');
-    for (const [index, pair] of assignment.entries()) {
-      const pairId = randomUUID();
-      await client.query('INSERT INTO pairs(id,session_id,number,initial_budget,mode) VALUES ($1,$2,$3,$4,$5)',
-        [pairId, id, index + 1, pair.budget, pair.mode]);
-      for (const player of pair.players) {
-        await client.query(
-          `INSERT INTO players(id,pair_id,session_id,team,token,start_speed,speed,budget,link_order)
-           VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8)`,
-          [randomUUID(), pairId, id, player.team, player.token, player.startSpeed, pair.budget,
-            linkOrder.indexOf(player.token) + 1]
-        );
-      }
+    for (const [index, team] of shuffle(TEAMS).entries()) {
+      await client.query(
+        'INSERT INTO players (id,session_id,team,token,link_order) VALUES ($1,$2,$3,$4,$5)',
+        [randomUUID(), id, team, randomBytes(32).toString('base64url'), index + 1]
+      );
     }
   });
   return { id };
 }
 
+export async function startSession(pool, id) {
+  await transact(pool, async client => {
+    // Registration and start share the same lock, so the roster cannot change while it is being paired.
+    const { rows: [session] } = await client.query(
+      'SELECT starts_manually, started_at, closed_at FROM sessions WHERE id=$1 FOR UPDATE', [id]
+    );
+    if (!session) throw new HttpError(404, 'Сессия не найдена.');
+    if (!session.starts_manually || session.started_at) return;
+    if (session.closed_at) throw new HttpError(409, 'Сессия завершена.');
+    const { rows: players } = await client.query(
+      'SELECT id FROM players WHERE session_id=$1 AND claimed_at IS NOT NULL ORDER BY link_order', [id]
+    );
+    if (players.length % 2 !== 0) throw new HttpError(409, 'Для старта нужно чётное число участников');
+    if (!players.length) throw new HttpError(409, 'Для старта нужны хотя бы два участника');
+    const matches = assignMatches(players);
+    for (const [index, match] of matches.entries()) {
+      const pairId = randomUUID();
+      await client.query(
+        'INSERT INTO pairs(id,session_id,number,initial_budget,mode) VALUES ($1,$2,$3,$4,$5)',
+        [pairId, id, index + 1, match.budget, match.mode]
+      );
+      for (const player of match.players) {
+        await client.query('UPDATE players SET pair_id=$2, start_speed=$3, speed=$3, budget=$4 WHERE id=$1',
+          [player.id, pairId, player.startSpeed, match.budget]);
+      }
+    }
+    await client.query(
+      'UPDATE sessions SET recruiting=false, started_at=now(), started_pairs=$2 WHERE id=$1', [id, matches.length]
+    );
+  });
+}
+
 export async function sessionDetails(pool, id) {
   const { rows: [session] } = await pool.query(
     `SELECT s.*,
-       (SELECT jsonb_agg(jsonb_build_object(
+       COALESCE((SELECT jsonb_agg(jsonb_build_object(
          'number', p.number, 'initial_budget', p.initial_budget, 'mode', p.mode, 'round', p.round,
          'ready', (SELECT count(*) FROM players WHERE pair_id=p.id AND ready),
-         'accepted', (SELECT count(*) FROM moves WHERE pair_id=p.id AND round=p.round)
-       ) ORDER BY p.number) FROM pairs p WHERE p.session_id=s.id) AS pairs,
+         'accepted', (SELECT count(*) FROM moves WHERE pair_id=p.id AND round=p.round),
+         'players', (SELECT jsonb_agg(jsonb_build_object('team', team, 'start_speed', start_speed)
+           ORDER BY start_speed DESC) FROM players WHERE pair_id=p.id)
+       ) ORDER BY p.number) FROM pairs p WHERE p.session_id=s.id), '[]'::jsonb) AS pairs,
        (SELECT jsonb_agg('/play#' || token ORDER BY link_order) FROM players WHERE session_id=s.id) AS links,
        (SELECT jsonb_agg(jsonb_build_object('team', team, 'occupied', claimed_at IS NOT NULL)
          ORDER BY link_order) FROM players WHERE session_id=s.id) AS seats
@@ -59,7 +84,7 @@ export async function sessionDetails(pool, id) {
 
 export async function reportRows(pool, experimentId, sessionIds, requestedVersion) {
   const { rows } = await pool.query(
-    `SELECT e.name AS experiment_name, s.id AS session_id, s.rehearsal, s.rules_version,
+    `SELECT e.name AS experiment_name, s.id AS session_id, s.name AS session_name, s.rehearsal, s.rules_version, s.started_pairs,
        p.id AS pair_id, p.initial_budget, p.mode, p.round AS next_round, u.team, u.start_speed,
        m.round, m.action, m.cost, m.gain, m.budget_after, m.speed_after,
        CASE WHEN m.round IS NOT NULL THEN COALESCE(m.budget_after + m.cost, u.budget) END AS budget_before
@@ -107,7 +132,7 @@ export function exportCsv(rows) {
       ? (row.gain === 5 ? 'success' : 'failure') : 'resolved';
     return [
       row.rules_version, row.session_id, row.pair_id, row.team, row.rehearsal,
-      !row.rehearsal && complete.get(row.session_id) === 10, row.initial_budget,
+      !row.rehearsal && complete.get(row.session_id) === row.started_pairs * 2, row.initial_budget,
       row.mode, row.start_speed === 2 ? 'leader' : 'trailer', row.round,
       row.action, result, row.gain, row.budget_before, row.budget_after, row.speed_after
     ].map(csvCell).join(',');

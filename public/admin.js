@@ -9,7 +9,7 @@ let checked = new Set();
 let detailVersion = 0;
 let reportVersion = 0;
 let refreshing = false;
-let recruitmentUpdating = false;
+let sessionUpdating = false;
 
 function connected(ok) {
   $('login').hidden = ok;
@@ -124,7 +124,15 @@ function showRecruitment(session) {
   const toggle = $('recruitment-toggle');
   toggle.dataset.open = String(open);
   toggle.textContent = open ? 'Закрыть набор' : 'Открыть набор';
-  toggle.disabled = recruitmentUpdating || Boolean(session.closed_at) || full;
+  toggle.hidden = Boolean(session.started_at);
+  toggle.disabled = sessionUpdating || Boolean(session.closed_at || session.started_at) || full;
+  const start = $('start-session');
+  const canStart = session.starts_manually && !session.started_at && !session.closed_at;
+  start.hidden = !canStart;
+  start.textContent = 'Начать с ' + occupied + ' участниками';
+  start.disabled = sessionUpdating || occupied < 2 || occupied % 2 !== 0;
+  const hint = canStart && occupied % 2 ? 'Для старта нужно чётное число участников' : '';
+  if ($('start-hint').textContent !== hint) message('start-hint', hint);
   $('join-share').hidden = !url;
   $('join-url').value = url ?? '';
   const qr = $('join-qr');
@@ -138,12 +146,14 @@ function showProgress(session) {
   $('session-name').textContent = session.name + (session.rehearsal ? ' · Репетиция' : '');
   const rounds = session.total_rounds;
   $('close').hidden = Boolean(session.closed_at);
-  $('progress').innerHTML = `<p class="muted">${session.closed_at ? 'Сессия закрыта' : 'Сессия открыта'} · Версия ${session.rules_version} · Раундов ${rounds}</p>
-    <div class="table-wrap"><table><thead><tr><th>Пара</th><th>Условие</th><th>Готовы</th><th>Прогресс</th></tr></thead>
+  const status = session.closed_at ? 'Сессия закрыта' : session.started_pairs ? 'Матчи запущены' : 'Ожидает старта';
+  $('progress').innerHTML = `<p class="muted">${status} · Версия ${session.rules_version} · Раундов ${rounds} · Пар ${session.started_pairs}</p>
+    ${session.pairs.length ? `<div class="table-wrap"><table><thead><tr><th>Пара</th><th>Команды</th><th>Условие</th><th>Готовы</th><th>Прогресс</th></tr></thead>
     <tbody>${session.pairs.map(pair => `<tr><td>${pair.number}</td>
+      <td>${pair.players.map(player => escape(player.team)).join(' / ')}</td>
       <td>${pair.initial_budget} · ${MODES[pair.mode]}</td><td>${pair.ready}/2</td>
       <td>${pair.round > rounds ? 'Матч завершён' : 'Раунд ' + pair.round + ' из ' + rounds + ' · ходов ' + pair.accepted + '/2'}</td>
-    </tr>`).join('')}</tbody></table></div>`;
+    </tr>`).join('')}</tbody></table></div>` : ''}`;
 }
 
 async function openSession(id) {
@@ -197,7 +207,7 @@ function nextPilotReport(report) {
   <div class="table-wrap"><table>
     <thead><tr><th>Бюджет</th><th>Пар</th><th>Пар с разным выбором прорыва</th><th>Эффект, п. п.</th><th>p</th></tr></thead>
     <tbody>${h1.map(row => `<tr><td>${row.budget}</td><td>${row.pairs}</td><td>${row.discordant}</td>
-      <td>${format(row.effect, 2)}</td><td>${row.pairs ? format(row.p, 6) : 'Нет пар'}</td></tr>`).join('')}</tbody>
+      <td>${format(row.effect, 2)}</td><td>${row.pairs ? format(row.p, 6) : 'Нет наблюдений'}</td></tr>`).join('')}</tbody>
   </table></div>
   <p><strong>p для вывода при обоих бюджетах</strong> · ${h1Overall === null ? 'Недоступно' : format(h1Overall, 6)}</p>
   <h3>H2 · Дополнительная проверка</h3>
@@ -226,11 +236,27 @@ function nextPilotReport(report) {
   </table></div>`;
 }
 
+function sessionBreakdown(report) {
+  if (!report.sessionBreakdown.length) return '';
+  return `<h3>Состав сессий</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Сессия</th><th>Игроков на старте</th><th>Пар по условиям</th><th>Первый раунд</th><th>Завершили матч</th><th>Отбор</th></tr></thead>
+      <tbody>${report.sessionBreakdown.map(session => `<tr><td>${escape(session.name)}</td>
+        <td>${session.startedPairs * 2}</td><td>${session.conditions.filter(row => row.pairs)
+          .map(row => row.budget + ' · ' + MODES[row.mode] + ' (' + row.pairs + ')').join('<br>') || 'Нет наблюдений'}</td>
+        <td>${session.firstRoundsCompleted}/${session.startedPairs}</td><td>${session.completedPairs}/${session.startedPairs}</td>
+        <td>${session.rehearsal ? 'Репетиция' : session.included ? 'Включена' : 'Исключена'}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <p class="muted">Схема назначения условий зависит от размера сессии. Сравнивайте результаты внутри одинаковых условий и учитывайте число пар.</p>`;
+}
+
 function reportHtml(report) {
   const metrics = {
-    'Назначено мест': report.assigned,
+    'Участников на старте': report.assigned,
+    'Запущено пар': report.startedPairs,
     'Пар завершили 1-й раунд': report.firstRoundsCompleted,
-    'Сессий в отчёте': report.includedSessions,
+    [`Пар сыграли все ${report.totalRounds} раунда`]: report.completedPairs,
+    'Сессий в сводном анализе': report.includedSessions,
     'Неполных сессий исключено': report.excludedSessions,
     'Репетиций исключено': report.rehearsals,
     'Участников в отчёте': report.participants,
@@ -240,8 +266,10 @@ function reportHtml(report) {
   <p class="muted">${escape(report.experiment)} · Версия правил ${report.version} ·
     ${report.rehearsalReport ? 'Данные отдельной репетиции' : 'Основные сессии'}</p>
   <dl class="metrics">${Object.entries(metrics).map(([label, count]) => `<div><dt>${label}</dt><dd>${count}</dd></div>`).join('')}</dl>
-  ${report.includedSessions ? '' : report.rehearsalReport ? '<p>Первый раунд ещё не завершила ни одна пара.</p>'
-    : '<p>Для основного анализа нужна сессия, в которой все пять пар завершили первый раунд.</p>'}
+  ${sessionBreakdown(report)}
+  ${!report.rehearsalReport && report.excludedSessions ? (report.pilot
+    ? '<p>Эта сессия ещё не входит в сводный анализ. Ниже показаны доступные данные.</p>'
+    : '<p>В сводный анализ входят сессии, в которых все запущенные пары завершили первый раунд.</p>') : ''}
   ${report.version === 1 ? legacyReport(report) : nextPilotReport(report)}`;
 }
 
@@ -284,27 +312,29 @@ $('report-version').addEventListener('change', () => {
   renderSessions();
 });
 $('copy-join-url').addEventListener('click', () => void copyLink($('join-url')));
-$('recruitment-toggle').addEventListener('click', () => {
+function changeSession(path, body) {
   const id = detailsId;
-  if (!id || recruitmentUpdating) return;
+  if (!id || sessionUpdating) return;
   const version = ++detailVersion;
-  const button = $('recruitment-toggle');
-  const open = button.dataset.open !== 'true';
-  recruitmentUpdating = true;
-  button.disabled = true;
+  sessionUpdating = true;
+  $('recruitment-toggle').disabled = true;
+  $('start-session').disabled = true;
   void act(null, async () => {
-    let session;
     try {
-      session = await request(API + '/sessions/' + id + '/recruitment', { body: { open } });
-    } finally {
-      recruitmentUpdating = false;
+      const session = await request(API + '/sessions/' + id + path, { body });
       if (version === detailVersion && id === detailsId) {
-        if (session) showProgress(session);
-        else button.disabled = false;
+        sessionUpdating = false;
+        showProgress(session);
       }
+    } finally {
+      sessionUpdating = false;
     }
   });
-});
+}
+
+$('recruitment-toggle').addEventListener('click', () =>
+  changeSession('/recruitment', { open: $('recruitment-toggle').dataset.open !== 'true' }));
+$('start-session').addEventListener('click', () => changeSession('/start', {}));
 $('close').addEventListener('click', () => {
   const id = detailsId;
   if (!id || !confirm('Закрыть сессию? После закрытия новые ходы не принимаются.')) return;
@@ -334,7 +364,7 @@ $('logout').addEventListener('click', () => void act($('logout'), async () => {
 setInterval(async () => {
   const id = detailsId;
   const version = detailVersion;
-  if (!id || refreshing || recruitmentUpdating || document.hidden) return;
+  if (!id || refreshing || sessionUpdating || document.hidden) return;
   refreshing = true;
   try {
     const session = await request(API + '/sessions/' + id);

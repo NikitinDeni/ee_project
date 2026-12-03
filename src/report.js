@@ -174,9 +174,12 @@ export function buildReport({ rows, experiment, version, pilot, rehearsalReport 
   for (const row of rows) {
     if (!row.session_id) continue;
     if (!sessions.has(row.session_id)) {
-      sessions.set(row.session_id, { rehearsal: row.rehearsal, pairs: new Map() });
+      sessions.set(row.session_id, {
+        name: row.session_name, rehearsal: row.rehearsal, started: row.started_pairs, pairs: new Map()
+      });
     }
     const session = sessions.get(row.session_id);
+    if (row.pair_id == null) continue;
     if (!session.pairs.has(row.pair_id)) {
       session.pairs.set(row.pair_id, {
         budget: row.initial_budget, mode: row.mode, nextRound: row.next_round, first: [], moves: []
@@ -187,17 +190,23 @@ export function buildReport({ rows, experiment, version, pilot, rehearsalReport 
     pair.moves.push(row);
     if (row.round === 1) pair.first.push(row);
   }
-  const eligible = [...sessions.values()].filter(session => session.rehearsal === rehearsalReport);
-  const allPairs = eligible.flatMap(session => [...session.pairs.values()]);
-  const included = eligible.flatMap(session => {
-    const pairs = [...session.pairs].filter(([, pair]) => pair.first.length === 2);
-    const qualifies = rehearsalReport ? pairs.length > 0 : pairs.length === 5;
-    return qualifies ? [{ pairs: new Map(pairs) }] : [];
-  });
-  const includedPairs = included.flatMap(session => [...session.pairs.values()]);
+
   const totalRounds = RULESETS[version].rounds;
-  const conditions = conditionsFor(version).map(condition => {
-    const pairs = includedPairs.filter(pair => pair.budget === condition.budget && pair.mode === condition.mode);
+  const design = conditionsFor(version);
+  const scope = [...sessions.values()].filter(session => session.rehearsal === rehearsalReport);
+  const qualifies = session => session.started > 0 && session.pairs.size === session.started &&
+    [...session.pairs.values()].every(pair => pair.first.length === 2);
+  const included = scope.filter(qualifies);
+  const observed = pilot ? scope : included;
+  const observedPairs = observed.flatMap(session => [...session.pairs.values()]);
+  const eligible = observed.map(session => ({
+    pairs: new Map([...session.pairs].filter(([, pair]) => pair.first.length === 2))
+  }));
+  const testPairs = eligible.flatMap(session => [...session.pairs.values()]);
+  const allPairs = scope.flatMap(session => [...session.pairs.values()]);
+  const startedPairs = scope.reduce((sum, session) => sum + session.started, 0);
+  const conditions = design.map(condition => {
+    const pairs = observedPairs.filter(pair => pair.budget === condition.budget && pair.mode === condition.mode);
     return {
       ...condition,
       pairs: pairs.length,
@@ -213,17 +222,30 @@ export function buildReport({ rows, experiment, version, pilot, rehearsalReport 
       })
     };
   });
+
+  const sessionBreakdown = [...sessions.values()].map(session => {
+    const pairs = [...session.pairs.values()];
+    return {
+      name: session.name, rehearsal: session.rehearsal, included: !session.rehearsal && qualifies(session),
+      startedPairs: session.started, firstRoundsCompleted: pairs.filter(pair => pair.first.length === 2).length,
+      completedPairs: pairs.filter(pair => pair.nextRound > totalRounds).length,
+      conditions: design.map(condition => ({
+        ...condition, pairs: pairs.filter(pair => pair.budget === condition.budget && pair.mode === condition.mode).length
+      }))
+    };
+  });
   return {
-    experiment, version, pilot, rehearsalReport,
-    assigned: allPairs.length * 2,
+    experiment, version, pilot, rehearsalReport, totalRounds, startedPairs, sessionBreakdown,
+    assigned: startedPairs * 2,
     firstRoundsCompleted: allPairs.filter(pair => pair.first.length === 2).length,
-    includedSessions: included.length,
-    excludedSessions: eligible.length - included.length,
-    rehearsals: rehearsalReport ? 0 : sessions.size - eligible.length,
-    participants: includedPairs.length * 2,
-    pairs: includedPairs.length,
+    completedPairs: allPairs.filter(pair => pair.nextRound > totalRounds).length,
+    includedSessions: rehearsalReport ? 0 : included.length,
+    excludedSessions: rehearsalReport ? 0 : scope.length - included.length,
+    rehearsals: rehearsalReport ? 0 : sessions.size - scope.length,
+    participants: testPairs.length * 2,
+    pairs: testPairs.length,
     conditions,
-    completed: completedMatches(includedPairs, totalRounds),
-    tests: version === 1 ? legacyTests(included, includedPairs) : pilotTests(includedPairs)
+    completed: completedMatches(observedPairs, totalRounds),
+    tests: version === 1 ? legacyTests(eligible, testPairs) : pilotTests(testPairs)
   };
 }

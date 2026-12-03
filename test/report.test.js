@@ -1,21 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assignSession, conditionsFor, resolveAction, score, TEAMS } from '../src/game.js';
+import { assignMatches, conditionsFor, resolveAction, score, TEAMS } from '../src/game.js';
 import { buildReport } from '../src/report.js';
 
 const CONDITIONS = conditionsFor(2);
 
 test('randomization produces all four possible repetitions, unique teams and opposite roles', () => {
   for (const [duplicate, condition] of CONDITIONS.entries()) {
-    const pairs = assignSession(size => size === 4 ? duplicate : 0);
+    let firstDraw = true;
+    const pairs = assignMatches(TEAMS.map(team => ({ team })), () => {
+      if (!firstDraw) return 0;
+      firstDraw = false;
+      return duplicate;
+    });
     const players = pairs.flatMap(pair => pair.players);
     assert.deepEqual(players.map(player => player.team).sort(), [...TEAMS].sort());
-    assert.equal(new Set(players.map(player => player.token)).size, 10);
     for (const pair of pairs) assert.deepEqual(pair.players.map(player => player.startSpeed).sort(), [0, 2]);
     for (const expected of CONDITIONS) {
       assert.equal(pairs.filter(pair => pair.budget === expected.budget && pair.mode === expected.mode).length,
         expected === condition ? 2 : 1);
     }
+  }
+});
+
+test('six-player assignment can choose either technical budget', () => {
+  for (const [index, budget] of [8, 10].entries()) {
+    let firstDraw = true;
+    const pairs = assignMatches(TEAMS.slice(0, 6).map(team => ({ team })), () => {
+      if (!firstDraw) return 0;
+      firstDraw = false;
+      return index;
+    });
+    assert.deepEqual(pairs.filter(pair => pair.mode === 'technical').map(pair => pair.budget), [budget]);
   }
 });
 
@@ -43,7 +59,7 @@ function fixture(sessionId, { rehearsal = false, incomplete = false } = {}) {
   ].flatMap(([initial_budget, mode, leader, trailer], i) => [leader, trailer].map((y, seat) => {
     const resolved = !(incomplete && i === 4);
     return {
-      experiment_name: 'Пилот', session_id: sessionId, pair_id: i, rehearsal, initial_budget, mode,
+      session_name: 'Пилот', session_id: sessionId, started_pairs: 5, pair_id: i, rehearsal, initial_budget, mode,
       next_round: resolved ? 2 : 1, start_speed: seat === 0 ? 2 : 0, round: 1,
       action: y ? 'breakthrough' : 'skip', gain: resolved ? 0 : null, budget_before: initial_budget
     };
@@ -101,7 +117,8 @@ function nextFixture(sessionId, tournament8, tournament10, rehearsal = false) {
     [8, 'technical', ['skip', 'refine']],
     [10, 'technical', ['skip', 'refine']]
   ].flatMap(([initial_budget, mode, actions], pair_id) => actions.map((action, seat) => ({
-    session_id: sessionId, pair_id, rehearsal, initial_budget, mode, next_round: 2,
+    session_id: sessionId, session_name: sessionId, started_pairs: tournament8.length + 3,
+    pair_id, rehearsal, initial_budget, mode, next_round: 2,
     start_speed: seat === 0 ? 2 : 0, round: 1, action, gain: 0, budget_before: initial_budget
   })));
 }

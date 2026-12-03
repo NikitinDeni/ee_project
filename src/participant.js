@@ -16,10 +16,13 @@ export async function participantState(pool, playerId) {
            'budgetBefore', m.budget_after + m.cost, 'budget', m.budget_after, 'speed', m.speed_after)
            ORDER BY m.round, (m.player_id=me.id) DESC)
          FROM moves m WHERE m.pair_id=p.id AND m.gain IS NOT NULL), '[]'::jsonb) AS history
-     FROM players me JOIN pairs p ON p.id=me.pair_id
-     JOIN players rival ON rival.pair_id=p.id AND rival.id<>me.id
-     JOIN sessions s ON s.id=p.session_id WHERE me.id=$1`, [playerId]
+     FROM players me JOIN sessions s ON s.id=me.session_id
+     LEFT JOIN pairs p ON p.id=me.pair_id
+     LEFT JOIN players rival ON rival.pair_id=p.id AND rival.id<>me.id WHERE me.id=$1`, [playerId]
   );
+  if (state.number === null) {
+    return { waiting: true, closed_at: state.closed_at, rehearsal: state.rehearsal, you: { team: state.you.team } };
+  }
   return { ...state, total_rounds: RULESETS[state.rules_version].rounds };
 }
 
@@ -29,8 +32,9 @@ async function lockMatch(client, player) {
     'SELECT closed_at, rules_version FROM sessions WHERE id=$1 FOR SHARE', [player.session_id]
   );
   const { rows: [pair] } = await client.query(
-    'SELECT * FROM pairs WHERE id=$1 FOR UPDATE', [player.pair_id]
+    'SELECT p.* FROM players u JOIN pairs p ON p.id=u.pair_id WHERE u.id=$1 FOR UPDATE OF p', [player.id]
   );
+  if (!pair) throw new HttpError(409, session.closed_at ? 'Сессия закрыта.' : 'Ведущий ещё не запустил матч.');
   return { session, pair };
 }
 

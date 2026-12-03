@@ -56,11 +56,12 @@ export function sharedJoinUrl(code, origin) {
 export async function setRecruitment(pool, id, open) {
   await transact(pool, async client => {
     const { rows: [session] } = await client.query(
-      'SELECT id, closed_at FROM sessions WHERE id=$1 FOR UPDATE', [id]
+      'SELECT id, closed_at, started_at FROM sessions WHERE id=$1 FOR UPDATE', [id]
     );
     if (!session) throw new HttpError(404, 'Сессия не найдена.');
     if (open) {
       if (session.closed_at) throw new HttpError(409, 'Сессия завершена.');
+      if (session.started_at) throw new HttpError(409, 'Матч уже запущен.');
       const { rowCount } = await client.query(
         'SELECT 1 FROM players WHERE session_id=$1 AND claimed_at IS NULL LIMIT 1', [id]
       );
@@ -137,14 +138,20 @@ export async function claimSeat(pool, code, hash) {
 
 export async function activatePersonalSeat(pool, token, hash) {
   const { rows: [player] } = await pool.query(
-    `SELECT p.id, p.pair_id, p.session_id, p.claimed_at,
+    `SELECT p.id, p.session_id, p.claimed_at,
        EXISTS (SELECT 1 FROM browser_seats WHERE session_id=p.session_id AND browser_hash=$2) AS browser_known
      FROM players p WHERE p.token=$1`, [token, hash]
   );
   if (!player) throw new HttpError(404, 'Личная ссылка не найдена.');
   if (!player.claimed_at || (hash && !player.browser_known)) {
     await transact(pool, async client => {
-      await client.query('SELECT id FROM sessions WHERE id=$1 FOR UPDATE', [player.session_id]);
+      const { rows: [session] } = await client.query(
+        'SELECT starts_manually, recruiting FROM sessions WHERE id=$1 FOR UPDATE', [player.session_id]
+      );
+      if (session.starts_manually && !session.recruiting && !player.claimed_at) {
+        const { rows: [current] } = await client.query('SELECT claimed_at FROM players WHERE id=$1', [player.id]);
+        if (!current.claimed_at) throw new HttpError(409, CLOSED);
+      }
       await occupySeat(client, player, hash);
     });
   }

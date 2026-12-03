@@ -1,4 +1,4 @@
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 
 export const TEAMS = [
   'Mercedes', 'Ferrari', 'Red Bull Racing', 'McLaren', 'Racing Bulls',
@@ -29,18 +29,23 @@ export function shuffle(items, draw = randomInt) {
   return shuffled;
 }
 
-export function assignSession(draw = randomInt) {
-  const teams = shuffle(TEAMS, draw);
-  const base = conditionsFor(CURRENT_RULES_VERSION);
-  const conditions = shuffle([...base, base[draw(base.length)]], draw);
-  return conditions.map((condition, index) => {
+export function assignMatches(players, draw = randomInt) {
+  const conditions = conditionsFor(CURRENT_RULES_VERSION);
+  const tournament = conditions.filter(condition => condition.mode === 'tournament');
+  const technical = conditions.filter(condition => condition.mode === 'technical');
+  const count = players.length / 2;
+  let selected = tournament.slice(0, count);
+  if (count === 3) selected.push(technical[draw(technical.length)]);
+  if (count >= 4) selected = [...conditions];
+  if (count === 5) selected.push(conditions[draw(conditions.length)]);
+
+  const seats = shuffle(players, draw);
+  return shuffle(selected, draw).map((condition, index) => {
     const leader = draw(2);
     return {
       ...condition,
-      players: teams.slice(index * 2, index * 2 + 2).map((team, seat) => ({
-        team,
-        startSpeed: seat === leader ? 2 : 0,
-        token: randomBytes(32).toString('base64url')
+      players: seats.slice(index * 2, index * 2 + 2).map((player, seat) => ({
+        ...player, startSpeed: seat === leader ? 2 : 0
       }))
     };
   });

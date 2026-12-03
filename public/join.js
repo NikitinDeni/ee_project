@@ -8,7 +8,7 @@ function render(state) {
   enter.hidden = state.status !== 'open';
   if (state.status === 'joined') {
     $('title').textContent = 'Ваша команда — ' + state.team;
-    $('status').textContent = 'Открываем правила матча…';
+    $('status').textContent = 'Открываем страницу матча…';
     $('continue').href = state.playPath;
     $('continue').hidden = false;
     setTimeout(() => location.replace(state.playPath), 700);

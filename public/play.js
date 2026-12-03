@@ -85,9 +85,19 @@ function history(state) {
 
 function render(state) {
   // Opponent readiness does not replace the quiz while the participant is answering it.
-  const signature = JSON.stringify({ ...state, opponent: { ...state.opponent, ready: state.you.ready && state.opponent.ready } });
+  const signature = JSON.stringify(state.waiting ? state :
+    { ...state, opponent: { ...state.opponent, ready: state.you.ready && state.opponent.ready } });
   if (signature === rendered) return;
   rendered = signature;
+  if (state.waiting) {
+    game.innerHTML = `<section class="panel stack">
+      <p class="meta">Ваша команда</p>
+      <h1>${escape(state.you.team)}</h1>
+      <p role="status">${state.closed_at ? 'Ведущий завершил сессию.' : 'Ожидаем старта. Ведущий запустит матч, после чего здесь появятся условия и контрольные вопросы.'}</p>
+    </section>`;
+    if (state.closed_at) stopped = true;
+    return true;
+  }
   const complete = state.round > state.total_rounds;
   const ready = state.you.ready && state.opponent.ready;
   const title = complete ? 'Матч завершён' : state.closed_at ? 'Сессия закрыта' :

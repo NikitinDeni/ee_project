@@ -195,12 +195,16 @@ test('migration from a populated version 1 database and version 2 HTTP acceptanc
   async function newSession(name, rehearsal = false) {
     const { id } = await admin(root + '/sessions', { body: { name, rehearsal }, status: 201 });
     const path = '/sessions/' + id;
-    const details = await admin(path);
-    const players = await Promise.all(details.links.map(link => {
+    const registration = await admin(path + '/recruitment', { body: { open: true } });
+    assert.deepEqual(registration.pairs, []);
+    const seats = registration.links.map(link => {
       assert.match(link, /^\/play#[A-Za-z0-9_-]{43}$/);
-      const player = { token: link.split('#')[1] };
-      return play(player).then(state => ({ ...player, state }));
-    }));
+      return { token: link.split('#')[1] };
+    });
+    const queued = await Promise.all(seats.map(player => play(player)));
+    assert.ok(queued.every(player => player.waiting && !player.opponent));
+    const details = await admin(path + '/start', { body: {} });
+    const players = await Promise.all(seats.map(async player => ({ ...player, state: await play(player) })));
     return { id, path, details, players };
   }
 
@@ -379,9 +383,9 @@ test('QR registration is session-scoped, concurrent, and recoverable', {
   const adminCookie = login.headers.get('set-cookie').split(';')[0];
   const adminRequest = (path, options) => send('/api/admin' + path, { cookie: adminCookie, ...options });
   const experiment = await (await adminRequest('/experiments', { body: { name: 'Проверка QR' }, status: 201 })).json();
-  async function create(name) {
+  async function create(name, rehearsal = true) {
     const { id } = await (await adminRequest('/experiments/' + experiment.id + '/sessions', {
-      body: { name, rehearsal: true }, status: 201
+      body: { name, rehearsal }, status: 201
     })).json();
     return '/sessions/' + id;
   }
@@ -434,6 +438,7 @@ test('QR registration is session-scoped, concurrent, and recoverable', {
   assert.equal(rejected.body.error, 'Все 10 мест заняты');
   assert.equal((await readState(firstPage, rejected.cookie)).status, 'full');
   assert.deepEqual((await details(first)).recruitment, { ...opened.recruitment, open: false, occupied: 10 });
+  assert.equal((await details(first)).started_at, null);
   await adminRequest(first + '/recruitment', { body: { open: true }, status: 409 });
 
   const { cookie, body: assigned } = accepted[0];
@@ -464,6 +469,9 @@ test('QR registration is session-scoped, concurrent, and recoverable', {
   await send(api(secondPage), { cookie: rejected.cookie, body: {}, status: 409 });
   assert.equal((await readState(secondPage, rejected.cookie)).status, 'closed');
   assert.deepEqual(await readState(secondPage, cookie), current);
+  assert.equal((await (await send('/api/play/state', { cookie, token })).json()).waiting, true);
+  const start = await (await adminRequest(second + '/start', { body: {} })).json();
+  assert.equal(start.started_pairs, 1);
 
   const restored = await (await send('/api/play/state', { cookie, token })).json();
   assert.equal(restored.you.team, current.team);
@@ -480,7 +488,8 @@ test('QR registration is session-scoped, concurrent, and recoverable', {
   assert.equal(recovered.you.team, current.team);
   assert.equal(recovered.history.find(move => move.side === 'you').action, 'refine');
   assert.deepEqual(await readState(secondPage, replacement), current);
-  assert.equal((await details(second)).recruitment.occupied, personal === alsoOpened.links[rival] ? 2 : 3);
+  assert.equal(alsoOpened.links[rival], personal);
+  assert.equal((await details(second)).recruitment.occupied, 2);
 
   await server.stop();
   const customOrigin = 'https://formula.example.org';
@@ -489,4 +498,145 @@ test('QR registration is session-scoped, concurrent, and recoverable', {
   assert.equal((await details(first)).recruitment.url, customOrigin + firstPage);
   const customQr = PNG.sync.read(Buffer.from(await (await adminRequest(first + '/qr.png')).arrayBuffer()));
   assert.equal(jsQR(new Uint8ClampedArray(customQr.data), customQr.width, customQr.height)?.data, customOrigin + firstPage);
+
+  const sessionId = path => path.split('/').at(-1);
+  const reportPath = '/experiments/' + experiment.id + '/report?sessions=';
+  const reportFor = async (...paths) => (await adminRequest(reportPath + paths.map(sessionId).join(','))).json();
+  const launch = async path => (await adminRequest(path + '/start', { body: {} })).json();
+  const register = async (page, browser) => (await send(api(page), { cookie: browser, body: {} })).json();
+  const gameState = async player => (await send('/api/play/state', player)).json();
+  async function prepare(size, name = 'Участников ' + size) {
+    const path = await create(name, false);
+    const session = await recruit(path, true);
+    const page = new URL(session.recruitment.url).pathname;
+    const firstCookie = await visit(page);
+    const firstPlayer = await register(page, firstCookie);
+    const token = firstPlayer.playPath.split('#')[1];
+    const waitingPlayer = await gameState({ token, cookie: firstCookie });
+    assert.deepEqual(waitingPlayer, { waiting: true, closed_at: null, rehearsal: false, you: { team: firstPlayer.team } });
+    await send('/api/play/ready', { token, cookie: firstCookie, body: { cost: 4, chance: 30, scoring: 'tournament' }, status: 409 });
+    const odd = await adminRequest(path + '/start', { body: {}, status: 409 });
+    assert.equal((await odd.json()).error, 'Для старта нужно чётное число участников');
+    const others = await Promise.all(Array.from({ length: size - 1 }, () => visit(page)));
+    const registered = await Promise.all([Promise.resolve(firstPlayer), ...others.map(browser => register(page, browser))]);
+    const [started, retried] = await Promise.all([launch(path), launch(path)]);
+    assert.deepEqual(retried.pairs, started.pairs);
+    assert.equal(retried.started_at, started.started_at);
+    assert.equal(started.started_pairs, size / 2);
+    assert.equal(started.recruitment.open, false);
+    const tokens = registered.map((player, index) => ({
+      token: player.playPath.split('#')[1], cookie: [firstCookie, ...others][index]
+    }));
+    const roster = await Promise.all(tokens.map(async player => ({ ...player, state: await gameState(player) })));
+    assert.deepEqual(roster.map(player => player.state.you.team).sort(), registered.map(player => player.team).sort());
+    assert.ok(roster.every(player => player.state.total_rounds === 4));
+    for (const pair of started.pairs) {
+      assert.deepEqual(roster.filter(player => player.state.number === pair.number)
+        .map(player => player.state.you.startSpeed).sort(), [0, 2]);
+    }
+    await Promise.all(roster.map(player => send('/api/play/ready', {
+      token: player.token, cookie: player.cookie, body: { cost: 4, chance: 30, scoring: player.state.mode }
+    })));
+    return { path, page, started, roster };
+  }
+
+  async function playRound(players, round) {
+    await Promise.all(players.map(player => send('/api/play/move', {
+      token: player.token, cookie: player.cookie,
+      body: { round, action: round === 1 ? (player.state.you.startSpeed === 2 ? 'refine' : 'breakthrough') : 'skip' }
+    })));
+  }
+
+  await t.test('start at each even size, preserve partial reports, and freeze the roster', async () => {
+    const pilots = new Map();
+    for (const size of [2, 4, 6, 8, 10]) {
+      const pilot = await prepare(size);
+      pilots.set(size, pilot);
+      const conditions = pilot.started.pairs.map(pair => pair.initial_budget + ':' + pair.mode);
+      const tournament = conditions.filter(value => value.endsWith('tournament')).sort();
+      assert.deepEqual([...new Set(tournament)], size === 2 ? ['8:tournament'] : ['10:tournament', '8:tournament']);
+      const technical = conditions.filter(value => value.endsWith('technical')).sort();
+      assert.equal(technical.length, size < 6 ? 0 : size === 6 ? 1 : size === 8 ? 2 : conditions.length - tournament.length);
+      if (size === 6) assert.ok(['8:technical','10:technical'].includes(technical[0]));
+      if (size >= 8) assert.deepEqual([...new Set(technical)], ['10:technical', '8:technical']);
+      await playRound(pilot.roster, 1);
+      if (size === 6) {
+        await playRound(pilot.roster.filter(player => player.state.number === 1), 2);
+      } else {
+        for (const round of [2, 3, 4]) await playRound(pilot.roster, round);
+        const final = await Promise.all(pilot.roster.map(gameState));
+        assert.ok(final.every(state => state.round === 5 && state.history.length === 8 && state.you.points !== null));
+      }
+    }
+
+    const two = await reportFor(pilots.get(2).path);
+    assert.equal(two.startedPairs, 1);
+    assert.equal(two.includedSessions, 1);
+    assert.equal(two.tests.h1[0].p, 0.5);
+    assert.equal(two.tests.h1[1].p, null);
+    assert.equal(two.tests.h1Overall, null);
+    const four = pilots.get(4);
+    const fourReport = await reportFor(four.path);
+    assert.equal(fourReport.startedPairs, 2);
+    assert.equal(fourReport.firstRoundsCompleted, 2);
+    assert.equal(fourReport.completedPairs, 2);
+    assert.equal(fourReport.includedSessions, 1);
+    assert.equal(fourReport.tests.h1Overall, 0.5);
+    assert.equal(fourReport.tests.h2.p, 0.5);
+    const csv = await (await adminRequest('/experiments/' + experiment.id + '/export.csv?sessions=' + sessionId(four.path))).text();
+    const [, ...records] = csv.trimEnd().split('\r\n');
+    assert.equal(records.length, 16);
+    assert.ok(records.every(row => row.includes(',false,true,')));
+    const unused = four.started.links.find(link => !four.roster.some(player => link.endsWith(player.token)));
+    await send('/api/play/state', { token: unused.split('#')[1], status: 409 });
+    assert.equal((await details(four.path)).recruitment.occupied, 4);
+
+    const six = await reportFor(pilots.get(6).path);
+    assert.equal(six.includedSessions, 1);
+    assert.equal(six.firstRoundsCompleted, 3);
+    assert.equal(six.completedPairs, 0);
+    assert.deepEqual([0, 1, 2, 3].map(round => six.conditions.reduce((sum, item) => sum + item.rounds[round].players, 0)), [6, 2, 0, 0]);
+
+    const partial = await prepare(4, 'Неполный первый раунд');
+    await playRound(partial.roster.filter(player => player.state.number === 1), 1);
+    const observed = await reportFor(partial.path);
+    assert.equal(observed.startedPairs, 2);
+    assert.equal(observed.excludedSessions, 1);
+    assert.equal(observed.firstRoundsCompleted, 1);
+    assert.equal(observed.conditions.reduce((sum, item) => sum + item.rounds[0].players, 0), 2);
+    const combined = await reportFor(pilots.get(2).path, four.path, pilots.get(6).path, partial.path);
+    assert.equal(combined.includedSessions, 3);
+    assert.equal(combined.excludedSessions, 1);
+    assert.equal(combined.startedPairs, 8);
+    assert.equal(combined.pairs, 6);
+    await server.stop();
+    server = await startServer(url, { ...production, PUBLIC_BASE_URL: customOrigin });
+    assert.deepEqual((await launch(four.path)).pairs.map(pair => pair.players), four.started.pairs.map(pair => pair.players));
+    assert.deepEqual(await reportFor(four.path), fourReport);
+  });
+
+  await t.test('registration competing with start never leaves an accepted team outside the roster', async () => {
+    const path = await create('Одновременный запрос', false);
+    const opened = await recruit(path, true);
+    const page = new URL(opened.recruitment.url).pathname;
+    const browsers = await Promise.all(Array.from({ length: 4 }, () => visit(page)));
+    await Promise.all(browsers.slice(0, 2).map(browser => register(page, browser)));
+    const [start, entry] = await Promise.all([
+      adminRequest(path + '/start', { body: {}, status: null }),
+      send(api(page), { cookie: browsers[2], body: {}, status: null })
+    ]);
+    if (start.ok) {
+      assert.equal((await start.json()).started_pairs, 1);
+      assert.equal(entry.status, 409);
+      assert.equal((await entry.json()).error, 'Набор закрыт');
+    } else {
+      assert.equal(start.status, 409);
+      assert.equal(entry.status, 200);
+      const third = await entry.json();
+      await register(page, browsers[3]);
+      const final = await launch(path);
+      assert.equal(final.started_pairs, 2);
+      assert.ok(final.pairs.some(pair => pair.players.some(player => player.team === third.team)));
+    }
+  });
 });
