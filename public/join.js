@@ -1,4 +1,5 @@
 import { $, errorText, message, request } from './shared.js';
+import { teamBadge, teamClass } from './teams.js';
 
 const endpoint = '/api/join/' + location.pathname.split('/')[2];
 const enter = $('enter');
@@ -7,6 +8,9 @@ let joining = false;
 function render(state) {
   enter.hidden = state.status !== 'open';
   if (state.status === 'joined') {
+    $('join-card').className = 'panel stack join-card team-surface ' + teamClass(state.team);
+    $('team-mark').innerHTML = teamBadge(state.team);
+    $('team-mark').hidden = false;
     $('title').textContent = 'Ваша команда — ' + state.team;
     $('status').textContent = 'Открываем страницу матча…';
     $('continue').href = state.playPath;

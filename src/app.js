@@ -1,7 +1,10 @@
 import express from 'express';
 import QRCode from 'qrcode';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TEAM_STYLES } from '../public/teams.js';
 import { RULESETS } from './game.js';
 import { HttpError } from './errors.js';
 import { createSession, exportCsv, reportRows, requiredName, sessionDetails, startSession } from './host.js';
@@ -16,6 +19,13 @@ const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const COOKIE = 'grid_host';
 const TTL = 8 * 60 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const teamStyles = TEAM_STYLES.map(team => {
+  const selector = '.team-' + team.key;
+  const colors = `${selector}{--team-accent:${team.accent};--team-shade:${team.shade}}`;
+  if (!existsSync(join(publicDir, team.icon.slice('/assets/'.length)))) return colors;
+  return colors + `${selector} .team-badge{background:#161619 url("${team.icon}") center/75% auto no-repeat}`
+    + `${selector} .team-badge span{visibility:hidden}`;
+}).join('\n');
 
 function verifyId(value) {
   if (typeof value !== 'string' || !UUID.test(value)) throw new HttpError(400, 'Некорректный идентификатор.');
@@ -70,6 +80,7 @@ export function createApp(pool, { password, secure = false, publicBaseUrl, draw 
     }
   });
 
+  app.get('/assets/team-styles.css', (req, res) => res.type('css').send(teamStyles));
   app.use('/assets', express.static(publicDir, { index: false }));
   app.get(['/', '/admin'], (req, res) => res.sendFile('admin.html', { root: publicDir }));
   app.get('/play', (req, res) => {

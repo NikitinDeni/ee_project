@@ -6,6 +6,7 @@
   <meta name="robots" content="noindex,nofollow">
   <title>Вход в игру · Гран-при инноваций</title>
   <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/team-styles.css">
   <script type="module" src="/assets/join.js"></script>
 </head>
 <body>
@@ -16,7 +17,8 @@
     </div>
   </header>
   <main class="shell play-layout">
-    <section class="panel stack join-card">
+    <section id="join-card" class="panel stack join-card">
+      <div id="team-mark" hidden></div>
       <h1 id="title">Вход в игру</h1>
       <p id="status" role="status">Загрузка сессии…</p>
       <p id="error" class="error" role="alert" hidden></p>

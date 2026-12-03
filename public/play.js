@@ -1,4 +1,5 @@
 import { $, ACTIONS, MODES, errorText, escape, message, request } from './shared.js';
+import { teamBadge, teamClass } from './teams.js';
 
 const token = location.hash.slice(1);
 window.addEventListener('hashchange', () => location.reload());
@@ -17,9 +18,12 @@ function scoring(mode) {
 }
 
 function teamCard(seat, title) {
-  return `<article class="team-card panel">
-    <p class="muted">${title} · ${seat.startSpeed === 2 ? 'Лидер' : 'Отстающий'}</p>
-    <h2>${escape(seat.team)}</h2>
+  return `<article class="team-card panel team-surface ${teamClass(seat.team)}">
+    <div class="team-heading">
+      ${teamBadge(seat.team)}
+      <div><p class="team-role">${title} · ${seat.startSpeed === 2 ? 'Лидер' : 'Отстающий'}</p>
+        <h2>${escape(seat.team)}</h2></div>
+    </div>
     <dl class="telemetry"><div><dt>Скорость</dt><dd>${seat.speed}</dd></div>
       <div><dt>Бюджет</dt><dd>${seat.budget}</dd></div></dl>
   </article>`;
@@ -90,9 +94,10 @@ function render(state) {
   if (signature === rendered) return;
   rendered = signature;
   if (state.waiting) {
-    game.innerHTML = `<section class="panel stack">
-      <p class="meta">Ваша команда</p>
-      <h1>${escape(state.you.team)}</h1>
+    game.innerHTML = `<section class="panel stack waiting-card team-surface ${teamClass(state.you.team)}">
+      <div class="team-heading">${teamBadge(state.you.team)}
+        <div><p class="team-role">Ваша команда</p><h1>${escape(state.you.team)}</h1></div>
+      </div>
       <p role="status">${state.closed_at ? 'Ведущий завершил сессию.' : 'Ожидаем старта. Ведущий запустит матч, после чего здесь появятся условия и контрольные вопросы.'}</p>
     </section>`;
     if (state.closed_at) stopped = true;
@@ -106,19 +111,34 @@ function render(state) {
     ? 'Ваш ход принят, ждём соперника. Ваш выбор — «' + ACTIONS[state.accepted].name + '».'
     : 'Вы готовы. Ждём, пока соперник ответит на контрольные вопросы.';
   let main = '';
-  if (complete) main = `<section class="panel result"><div class="muted">Ваши итоговые баллы</div><strong>${state.you.points}</strong><p>Сыграно раундов — ${state.total_rounds}.</p></section>`;
+  if (complete) {
+    main = `<section class="panel result team-surface ${teamClass(state.you.team)}">
+      <div class="team-heading">${teamBadge(state.you.team)}
+        <div><p class="team-role">Ваш результат</p><h2>${escape(state.you.team)}</h2></div>
+      </div>
+      <div class="result-score"><strong>${state.you.points}</strong><span>итоговых баллов</span></div>
+      <p class="muted">Сыграно раундов — ${state.total_rounds}.</p>
+    </section>`;
+  }
   else if (state.closed_at) main = '<p class="panel status">Ведущий завершил сессию.</p>';
   else if (!state.you.ready) main = quiz(state);
   else if (!ready || state.accepted) main = `<p class="panel status" role="status">${waiting}</p>`;
   else main = roundForm(state);
 
+  const teams = `<section class="teams" aria-label="Состояние команд">
+    ${teamCard(state.you, 'Ваша команда')}${teamCard(state.opponent, 'Соперник')}
+  </section>`;
+  const active = ready && !state.closed_at && !complete;
+  const content = complete ? main + teams :
+    active ? `<div class="race-grid">${teams}${main}</div>` : teams + main;
+  const budget = active ? '' : ' · Стартовый бюджет ' + state.initial_budget;
+  const scoreRule = active && state.mode === 'tournament'
+    ? 'По конечной скорости · победа 10, ничья 5, поражение 0.'
+    : scoring(state.mode);
   game.innerHTML = `<div class="stack">
-    <div><p class="meta">${state.rehearsal ? 'Репетиция · ' : ''}${MODES[state.mode]} · Стартовый бюджет ${state.initial_budget}</p>
-      <h1>${title}</h1><p class="muted">${scoring(state.mode)}</p></div>
-    <section class="teams" aria-label="Состояние команд">
-      ${teamCard(state.you, 'Ваша команда')}${teamCard(state.opponent, 'Соперник')}
-    </section>
-    ${main}${history(state)}
+    <header class="match-heading"><p class="meta">${state.rehearsal ? 'Репетиция · ' : ''}${MODES[state.mode]}${budget}</p>
+      <h1>${title}</h1><p class="muted">${scoreRule}</p></header>
+    ${content}${history(state)}
   </div>`;
   $('quiz')?.addEventListener('submit', event => {
     event.preventDefault();
